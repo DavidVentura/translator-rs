@@ -3,6 +3,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use crate::urls_and_hashtags::strip_urls_and_hashtags;
 use mnn_sys::{InferenceConfig, MemoryMode, PowerMode};
 use piper_rs::{
     BoundaryAfter, CoquiVitsModel, CotoviaVitsModel, Espeak, GlowTtsHifiganModel, KokoroLanguage,
@@ -897,18 +898,6 @@ fn to_phoneme_chunk(chunk: PiperPhonemeChunk) -> PhonemeChunk {
     }
 }
 
-fn is_url(word: &str) -> bool {
-    let lower = word.to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("www.")
-}
-
-fn strip_urls_and_hashtags(text: &str) -> String {
-    text.split_whitespace()
-        .filter(|word| !is_url(word) && !word.starts_with('#'))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 fn plan_speech_chunks_for_text(
     cache: &mut SpeechCache,
     paths: &SpeechModelPaths,
@@ -929,28 +918,4 @@ fn plan_speech_chunks_for_text(
                 .map(|chunks| chunks.into_iter().map(to_phoneme_chunk).collect::<Vec<_>>())
         },
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::strip_urls_and_hashtags;
-
-    #[test]
-    fn strips_urls_and_hashtags_keeping_surrounding_words() {
-        let input = "Check https://example.com/path now #cool and www.foo.org too";
-        assert_eq!(strip_urls_and_hashtags(input), "Check now and too");
-    }
-
-    #[test]
-    fn keeps_plain_text_untouched() {
-        assert_eq!(
-            strip_urls_and_hashtags("just plain words"),
-            "just plain words"
-        );
-    }
-
-    #[test]
-    fn keeps_hash_only_when_not_leading() {
-        assert_eq!(strip_urls_and_hashtags("C# is fine"), "C# is fine");
-    }
 }
