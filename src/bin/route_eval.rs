@@ -183,6 +183,7 @@ fn main() {
         None,
         install.clone(),
         &FsPackInstallChecker::new(install),
+        translator::cpu::read_cpu_topology().expect("read cpu topology"),
     )
     .expect("open session");
     let ppocr = session.ppocr_engine().expect("ppocr engine");

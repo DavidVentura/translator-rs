@@ -693,7 +693,7 @@ dependencies = [
 [[package]]
 name = "espeak-rs"
 version = "0.1.9"
-source = "git+https://github.com/DavidVentura/piper-rs#60b8daea72e8bd606086035d68a7ad7edd4a9fca"
+source = "git+https://github.com/DavidVentura/piper-rs#5f9ee7d41cf5b25de7ce3f8394621b980b012918"
 dependencies = [
  "espeak-rs-sys",
 ]
@@ -701,7 +701,7 @@ dependencies = [
 [[package]]
 name = "espeak-rs-sys"
 version = "0.1.9"
-source = "git+https://github.com/DavidVentura/piper-rs#60b8daea72e8bd606086035d68a7ad7edd4a9fca"
+source = "git+https://github.com/DavidVentura/piper-rs#5f9ee7d41cf5b25de7ce3f8394621b980b012918"
 dependencies = [
  "bindgen 0.69.5",
  "cmake",
@@ -1813,7 +1813,7 @@ dependencies = [
 [[package]]
 name = "mnn-sys"
 version = "0.1.0"
-source = "git+https://github.com/DavidVentura/mnn-sys#9c0d4527d5755de37affc5dd1517cf10073844ad"
+source = "git+https://github.com/DavidVentura/mnn-sys#c99b48f4129a082b5a63c85a7ccd75f9936ff9ad"
 dependencies = [
  "bindgen 0.69.5",
  "cc",
@@ -2268,7 +2268,7 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 [[package]]
 name = "piper-rs"
 version = "0.1.9"
-source = "git+https://github.com/DavidVentura/piper-rs#60b8daea72e8bd606086035d68a7ad7edd4a9fca"
+source = "git+https://github.com/DavidVentura/piper-rs#5f9ee7d41cf5b25de7ce3f8394621b980b012918"
 dependencies = [
  "espeak-rs",
  "fst",
@@ -3293,6 +3293,7 @@ dependencies = [
 name = "translator-core"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "log",
  "serde",
  "serde_json",
@@ -3457,6 +3458,7 @@ name = "translator-tts"
 version = "0.1.0"
 dependencies = [
  "log",
+ "mnn-sys",
  "piper-rs",
  "translator-core",
  "translator-transliterate",

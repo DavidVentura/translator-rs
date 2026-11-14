@@ -12,6 +12,8 @@
 
 use std::sync::{Arc, Condvar, Mutex};
 
+use translator_core::thread_priority::BackgroundPriority;
+
 struct SlotState<J> {
     pending: Option<J>,
     busy: bool,
@@ -47,6 +49,9 @@ impl<J: Send + 'static> SlotWorker<J> {
         std::thread::Builder::new()
             .name(name.to_string())
             .spawn(move || {
+                // Live OCR and translation share the cores with the camera
+                // preview and the overlay, which must not miss frames.
+                let _priority = BackgroundPriority::enter();
                 loop {
                     let job = {
                         let mut state = inner_clone.slot.lock().expect("worker slot poisoned");

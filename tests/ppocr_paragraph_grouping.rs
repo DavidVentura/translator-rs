@@ -65,8 +65,15 @@ fn indented_paragraph_first_line_groups_with_its_body() {
         model_path: rec,
         keys_path: keys,
     };
-    let engine = PpocrEngine::load(&det, None, None, vec![spec], 1, Some(ink.as_path()))
-        .expect("load ppocr engine");
+    let engine = PpocrEngine::load(
+        &det,
+        None,
+        None,
+        vec![spec],
+        std::num::NonZeroUsize::new(1).expect("non-zero thread count"),
+        Some(ink.as_path()),
+    )
+    .expect("load ppocr engine");
 
     let boxes = engine
         .detect_only_image(&image, PpocrProfile::Still)

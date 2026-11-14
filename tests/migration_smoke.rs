@@ -42,7 +42,11 @@ fn plan_filters_present_files_and_discard_removes_only_onnx() {
         ]"#,
     );
     let catalog = parse_and_validate_catalog(&json).unwrap();
-    let session = TranslatorSession::from_catalog(catalog, dir.to_string_lossy().into_owned());
+    let session = TranslatorSession::from_catalog(
+        catalog,
+        dir.to_string_lossy().into_owned(),
+        translator::cpu::read_cpu_topology().expect("read cpu topology"),
+    );
 
     let jobs = session.plan_migration();
     assert_eq!(jobs.len(), 2);

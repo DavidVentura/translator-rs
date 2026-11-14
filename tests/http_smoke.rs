@@ -122,7 +122,14 @@ fn libretranslate_endpoints() {
     let catalog_json = std::fs::read_to_string(catalog_path).expect("read catalog");
     let checker = FsPackInstallChecker::new(&base_dir);
     let session = Arc::new(
-        TranslatorSession::open(&catalog_json, None, base_dir, &checker).expect("open session"),
+        TranslatorSession::open(
+            &catalog_json,
+            None,
+            base_dir,
+            &checker,
+            translator::cpu::read_cpu_topology().expect("read cpu topology"),
+        )
+        .expect("open session"),
     );
     let output_dir =
         std::env::temp_dir().join(format!("translator-http-smoke-{}", std::process::id()));

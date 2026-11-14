@@ -55,8 +55,14 @@ fn translates_images_in_pdf() {
     let bundled_json =
         fs::read_to_string(bucket_path.join("index.json")).expect("read catalog index.json");
     let checker = FsPackInstallChecker::new(&bucket);
-    let session = TranslatorSession::open(&bundled_json, None, bucket.clone(), &checker)
-        .expect("open TranslatorSession");
+    let session = TranslatorSession::open(
+        &bundled_json,
+        None,
+        bucket.clone(),
+        &checker,
+        translator::cpu::read_cpu_topology().expect("read cpu topology"),
+    )
+    .expect("open TranslatorSession");
 
     let pdf_bytes = fs::read(&pdf_path).expect("read PDF_IMAGE_TEST_FILE");
     let original_len = pdf_bytes.len();

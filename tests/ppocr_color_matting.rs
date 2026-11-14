@@ -89,7 +89,7 @@ fn visual_color_matting_for_live_label() {
         None,
         None,
         vec![recognizer_spec],
-        1,
+        std::num::NonZeroUsize::new(1).expect("non-zero thread count"),
         ink_path.as_deref(),
     )
     .expect("load ppocr");

@@ -1,3 +1,5 @@
+use std::num::NonZeroUsize;
+
 use translator_core::api::{LanguageCode, TranslatorError, VoiceName};
 use translator_core::catalog::CatalogSnapshot;
 use translator_core::tts::{PcmAudio, SpeechChunk, TtsVoiceOption, UrlsAndHashtags};
@@ -11,16 +13,10 @@ pub struct TtsEngine {
     cache: SpeechCache,
 }
 
-impl Default for TtsEngine {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl TtsEngine {
-    pub fn new() -> Self {
+    pub fn new(inference_threads: NonZeroUsize) -> Self {
         Self {
-            cache: SpeechCache::new(),
+            cache: SpeechCache::new(inference_threads),
         }
     }
 
@@ -83,5 +79,9 @@ impl TtsEngine {
 
     pub fn clear(&mut self) {
         self.cache.clear();
+    }
+
+    pub fn set_inference_threads(&mut self, inference_threads: NonZeroUsize) {
+        self.cache.set_inference_threads(inference_threads);
     }
 }

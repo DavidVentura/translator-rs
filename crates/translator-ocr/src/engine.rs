@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use translator_core::api::{TranslatorError, TranslatorErrorKind};
@@ -22,17 +23,25 @@ struct PpocrEngineKey {
 
 pub struct OcrEngine {
     warm: Option<(PpocrEngineKey, Arc<PpocrEngine>)>,
-}
-
-impl Default for OcrEngine {
-    fn default() -> Self {
-        Self::new()
-    }
+    inference_threads: NonZeroUsize,
 }
 
 impl OcrEngine {
-    pub fn new() -> Self {
-        Self { warm: None }
+    pub fn new(inference_threads: NonZeroUsize) -> Self {
+        Self {
+            warm: None,
+            inference_threads,
+        }
+    }
+
+    /// Threads are fixed when the models load, so a change drops the warm
+    /// engine and the next use reloads it.
+    pub fn set_inference_threads(&mut self, inference_threads: NonZeroUsize) {
+        if self.inference_threads == inference_threads {
+            return;
+        }
+        self.inference_threads = inference_threads;
+        self.warm = None;
     }
 
     pub fn engine(&mut self, snap: &CatalogSnapshot) -> Result<Arc<PpocrEngine>, TranslatorError> {
@@ -148,7 +157,7 @@ impl OcrEngine {
             classifier_path.as_deref(),
             textline_orientation_path.as_deref(),
             specs,
-            4,
+            self.inference_threads,
             ink_path.as_deref(),
         )?;
         let engine = Arc::new(engine);

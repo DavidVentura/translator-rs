@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -68,8 +69,11 @@ pub struct DocAligner {
 }
 
 impl DocAligner {
-    pub fn load(model_path: &Path, intra_threads: usize) -> Result<Self, TranslatorError> {
-        let engine = load_doc_align_engine(model_path, intra_threads)?;
+    pub fn load(
+        model_path: &Path,
+        inference_threads: NonZeroUsize,
+    ) -> Result<Self, TranslatorError> {
+        let engine = load_doc_align_engine(model_path, inference_threads)?;
         Ok(Self {
             engine: Mutex::new(engine),
         })

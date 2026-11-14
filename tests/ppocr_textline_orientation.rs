@@ -61,7 +61,7 @@ fn estimator_and_dewarp_handle_all_four_rotations() {
             model_path: rec,
             keys_path: keys,
         }],
-        1,
+        std::num::NonZeroUsize::new(1).expect("non-zero thread count"),
         None,
     )
     .expect("load ppocr");

@@ -57,7 +57,7 @@ fn demo_image_matches_paddle_reference() {
             model_path: rec_path,
             keys_path,
         }],
-        1,
+        std::num::NonZeroUsize::new(1).expect("non-zero thread count"),
         None,
     )
     .expect("load ppocr");

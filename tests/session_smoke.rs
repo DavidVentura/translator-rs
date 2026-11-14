@@ -162,8 +162,14 @@ fn one_session_translates_and_speaks_from_several_threads() {
 
     let checker = FsPackInstallChecker::new(base.to_str().expect("utf-8 temp dir"));
     let session = Arc::new(
-        TranslatorSession::open(&index, None, base.display().to_string(), &checker)
-            .expect("session opens"),
+        TranslatorSession::open(
+            &index,
+            None,
+            base.display().to_string(),
+            &checker,
+            translator::cpu::read_cpu_topology().expect("read cpu topology"),
+        )
+        .expect("session opens"),
     );
 
     let translator = {

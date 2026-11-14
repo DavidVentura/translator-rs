@@ -8,6 +8,8 @@ pub use translator_align::doc_align_refine;
 pub use translator_core::api;
 pub use translator_core::catalog;
 pub use translator_core::coords;
+pub use translator_core::cpu;
+pub use translator_core::cpu_probe;
 pub use translator_core::homography;
 pub use translator_core::homography_ekf;
 pub use translator_core::language;

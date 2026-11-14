@@ -7,7 +7,13 @@ use translator::{
 
 fn main() {
     let checker = FsPackInstallChecker::new("");
-    let session = TranslatorSession::open("{}", None, String::new(), &checker);
+    let session = TranslatorSession::open(
+        "{}",
+        None,
+        String::new(),
+        &checker,
+        translator::cpu::read_cpu_topology().expect("read cpu topology"),
+    );
 
     if black_box(false) {
         if let Ok(session) = session {

@@ -9,6 +9,8 @@ use slimt_sys::{
     TranslationWithAlternatives as SlimtTranslationWithAlternatives,
 };
 
+use translator_core::thread_priority::BackgroundPriority;
+
 use crate::sentence_split::split_sentences;
 use crate::translate::{
     TokenAlignment, TranslationWithAlignment, TranslationWithAlternatives, WordAlternative,
@@ -69,6 +71,8 @@ impl BergamotEngine {
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|n| *n > 0)
             .unwrap_or(DEFAULT_WORKERS);
+        // slimt's workers inherit the priority of the thread that creates them.
+        let _priority = BackgroundPriority::enter();
         Self {
             service: BlockingService::with_workers(workers, DEFAULT_CACHE_SIZE),
             models: HashMap::new(),

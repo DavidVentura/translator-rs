@@ -79,7 +79,7 @@ fn dump_real_image_classification_across_rotations() {
             model_path: rec,
             keys_path: keys,
         }],
-        1,
+        std::num::NonZeroUsize::new(1).expect("non-zero thread count"),
         None,
     )
     .expect("load ppocr");

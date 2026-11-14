@@ -785,8 +785,15 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("ink model: {}", p.display());
         }
         Some(
-            PpocrEngine::load(&det, None, None, vec![spec], 4, ink_path.as_deref())
-                .map_err(|e| format!("load ppocr: {e:?}"))?,
+            PpocrEngine::load(
+                &det,
+                None,
+                None,
+                vec![spec],
+                std::num::NonZeroUsize::new(4).expect("non-zero thread count"),
+                ink_path.as_deref(),
+            )
+            .map_err(|e| format!("load ppocr: {e:?}"))?,
         )
     } else {
         None
@@ -1817,8 +1824,11 @@ fn run_docaligner_stage(
     engine: Option<&PpocrEngine>,
     index: &mut serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), String> {
-    let aligner = DocAligner::load(&cli.docaligner, 4)
-        .map_err(|e| format!("load DocAligner {}: {e:?}", cli.docaligner.display()))?;
+    let aligner = DocAligner::load(
+        &cli.docaligner,
+        std::num::NonZeroUsize::new(4).expect("non-zero thread count"),
+    )
+    .map_err(|e| format!("load DocAligner {}: {e:?}", cli.docaligner.display()))?;
     let (w, h) = (rgba.width(), rgba.height());
     let detection = aligner
         .detect(rgba.as_raw(), w, h)

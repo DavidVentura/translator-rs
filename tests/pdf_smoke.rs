@@ -161,8 +161,14 @@ fn smoke_translate_and_write_pdf() {
     let catalog_path = bucket_path.join("index.json");
     let bundled_json = fs::read_to_string(&catalog_path).expect("read catalog index.json");
     let checker = FsPackInstallChecker::new(&bucket);
-    let session = TranslatorSession::open(&bundled_json, None, bucket.clone(), &checker)
-        .expect("open TranslatorSession");
+    let session = TranslatorSession::open(
+        &bundled_json,
+        None,
+        bucket.clone(),
+        &checker,
+        translator::cpu::read_cpu_topology().expect("read cpu topology"),
+    )
+    .expect("open TranslatorSession");
 
     let available_langs = session.available_languages();
     let target = session

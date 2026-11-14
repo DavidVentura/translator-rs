@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use translator_core::api::{TranslatorError, TranslatorErrorKind};
@@ -8,17 +9,25 @@ use crate::doc_align_refine::{QuadQuality, refine_quad_with_quality};
 
 pub struct DocAlignEngine {
     warm: Option<(String, Arc<DocAligner>)>,
-}
-
-impl Default for DocAlignEngine {
-    fn default() -> Self {
-        Self::new()
-    }
+    inference_threads: NonZeroUsize,
 }
 
 impl DocAlignEngine {
-    pub fn new() -> Self {
-        Self { warm: None }
+    pub fn new(inference_threads: NonZeroUsize) -> Self {
+        Self {
+            warm: None,
+            inference_threads,
+        }
+    }
+
+    /// Threads are fixed when the model loads, so a change drops the warm
+    /// aligner and the next use reloads it.
+    pub fn set_inference_threads(&mut self, inference_threads: NonZeroUsize) {
+        if self.inference_threads == inference_threads {
+            return;
+        }
+        self.inference_threads = inference_threads;
+        self.warm = None;
     }
 
     fn aligner(&mut self, snap: &CatalogSnapshot) -> Result<Arc<DocAligner>, TranslatorError> {
@@ -42,7 +51,7 @@ impl DocAlignEngine {
                 return Ok(Arc::clone(aligner));
             }
         }
-        let aligner = Arc::new(DocAligner::load(&abs_path, 2)?);
+        let aligner = Arc::new(DocAligner::load(&abs_path, self.inference_threads)?);
         self.warm = Some((abs_str, Arc::clone(&aligner)));
         Ok(aligner)
     }

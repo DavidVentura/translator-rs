@@ -70,7 +70,7 @@ fn main() {
             model_path: rec_path,
             keys_path,
         }],
-        4,
+        std::num::NonZeroUsize::new(4).expect("non-zero thread count"),
         None,
     )
     .expect("load ppocr engine");

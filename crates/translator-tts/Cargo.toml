@@ -11,6 +11,7 @@ path = "src/lib.rs"
 [dependencies]
 translator-core = { path = "../translator-core" }
 piper-rs = { git = "https://github.com/DavidVentura/piper-rs", features = ["japanese", "fst-normalization", "mnn"] }
+mnn-sys = { git = "https://github.com/DavidVentura/mnn-sys" }
 translator-transliterate = { path = "../translator-transliterate", optional = true }
 log = "0.4"
 

@@ -47,8 +47,15 @@ fn run(image: &str) -> Option<Vec<LineColor>> {
     let (w, h) = rgba.dimensions();
     let dyn_image = DynamicImage::ImageRgba8(rgba.clone());
 
-    let engine = PpocrEngine::load(&det_path, None, None, vec![], 1, Some(&ink_path))
-        .expect("load ppocr (det + ink)");
+    let engine = PpocrEngine::load(
+        &det_path,
+        None,
+        None,
+        vec![],
+        std::num::NonZeroUsize::new(1).expect("non-zero thread count"),
+        Some(&ink_path),
+    )
+    .expect("load ppocr (det + ink)");
     let boxes: Vec<DetectedTextBox> = engine
         .detect_only_image(&dyn_image, PpocrProfile::Still)
         .expect("detect");

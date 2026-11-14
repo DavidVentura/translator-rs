@@ -60,8 +60,15 @@ fn main() {
         model_path: rec,
         keys_path: keys,
     };
-    let engine = PpocrEngine::load(&det, None, None, vec![spec], 4, None)
-        .unwrap_or_else(|e| panic!("load engine: {e:?}"));
+    let engine = PpocrEngine::load(
+        &det,
+        None,
+        None,
+        vec![spec],
+        std::num::NonZeroUsize::new(4).expect("non-zero thread count"),
+        None,
+    )
+    .unwrap_or_else(|e| panic!("load engine: {e:?}"));
     let sdir = out.join("strips");
     fs::create_dir_all(&sdir).unwrap();
 

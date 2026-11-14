@@ -102,7 +102,15 @@ fn load_engine() -> PpocrEngine {
         model_path: rec,
         keys_path: keys,
     };
-    PpocrEngine::load(&det, None, None, vec![spec], 1, None).expect("load ppocr")
+    PpocrEngine::load(
+        &det,
+        None,
+        None,
+        vec![spec],
+        std::num::NonZeroUsize::new(1).expect("non-zero thread count"),
+        None,
+    )
+    .expect("load ppocr")
 }
 
 /// Axis-aligned pill footprint in canonical coords. The recovery only needs "is

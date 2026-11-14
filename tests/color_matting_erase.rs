@@ -129,8 +129,15 @@ fn run_case(image_path: &str, case: &str) {
         eprintln!("ink model missing; skipping");
         return;
     }
-    let engine =
-        PpocrEngine::load(&det_path, None, None, vec![], 1, Some(&ink_path)).expect("load ppocr");
+    let engine = PpocrEngine::load(
+        &det_path,
+        None,
+        None,
+        vec![],
+        std::num::NonZeroUsize::new(1).expect("non-zero thread count"),
+        Some(&ink_path),
+    )
+    .expect("load ppocr");
     let det_boxes = engine
         .detect_only_image(&dyn_image, PpocrProfile::Still)
         .expect("detect fixture");
@@ -488,8 +495,15 @@ fn overlay_case(image_path: &str, case: &str) {
     let rgba = raw.to_rgba8();
     let dyn_image = downscale_to_max_side(raw, DET_MAX_SIDE);
 
-    let engine =
-        PpocrEngine::load(&det_path, None, None, vec![], 1, Some(&ink_path)).expect("load ppocr");
+    let engine = PpocrEngine::load(
+        &det_path,
+        None,
+        None,
+        vec![],
+        std::num::NonZeroUsize::new(1).expect("non-zero thread count"),
+        Some(&ink_path),
+    )
+    .expect("load ppocr");
     let det = engine
         .detect_only_image(&dyn_image, PpocrProfile::Still)
         .expect("detect");

@@ -36,8 +36,14 @@ fn smoke_translate_fixture_odts_en_to_es() {
         panic!("read catalog {}: {err}", catalog_path.display());
     });
     let checker = FsPackInstallChecker::new(&bucket);
-    let session = TranslatorSession::open(&bundled_json, None, bucket.clone(), &checker)
-        .expect("open TranslatorSession");
+    let session = TranslatorSession::open(
+        &bundled_json,
+        None,
+        bucket.clone(),
+        &checker,
+        translator::cpu::read_cpu_topology().expect("read cpu topology"),
+    )
+    .expect("open TranslatorSession");
     let available_langs: Vec<LanguageCode> = session
         .language_overview()
         .into_iter()

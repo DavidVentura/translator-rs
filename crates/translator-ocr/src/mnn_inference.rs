@@ -1,11 +1,32 @@
+use std::num::NonZeroUsize;
 use std::path::Path;
 
-use mnn_sys::{InferenceConfig, InferenceEngine, MemoryMode, PrecisionMode};
+use mnn_sys::{InferenceConfig, InferenceEngine, MemoryMode, PowerMode, PrecisionMode};
 
 use translator_core::api::{TranslatorError, TranslatorErrorKind};
 
-pub(crate) struct MnnSession {
+pub struct MnnSession {
     engine: InferenceEngine,
+}
+
+/// How a session spreads its work over cores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Threading {
+    /// Every layer split across this many threads, pinned to the fastest
+    /// cores so no thread lands on an efficiency core the others wait for.
+    Pinned(NonZeroUsize),
+    /// One thread the scheduler places, for sessions that run side by side in
+    /// a pool and never wait on each other, so slower cores still add work.
+    Single,
+}
+
+impl Threading {
+    fn config(self) -> InferenceConfig {
+        match self {
+            Self::Pinned(threads) => InferenceConfig::new(threads).with_power(PowerMode::High),
+            Self::Single => InferenceConfig::new(NonZeroUsize::MIN),
+        }
+    }
 }
 
 /// `MemoryMode::Low` selects MNN's dynamic int8 GEMM, which is only fast on
@@ -37,10 +58,10 @@ fn default_memory_mode() -> MemoryMode {
 }
 
 impl MnnSession {
-    pub fn load(model_path: &Path, intra_threads: usize) -> Result<Self, TranslatorError> {
+    pub fn load(model_path: &Path, threading: Threading) -> Result<Self, TranslatorError> {
         Self::load_with_modes(
             model_path,
-            intra_threads,
+            threading,
             PrecisionMode::Low,
             default_memory_mode(),
         )
@@ -50,26 +71,21 @@ impl MnnSession {
     /// re-enabling the Strassen-1x1 / Winograd conv paths. Right for conv-only models
     /// (e.g. the ink matte) — `Low` would route them into the slow per-tile
     /// weight-dequant GEMM that skips those paths.
-    pub fn load_conv(model_path: &Path, intra_threads: usize) -> Result<Self, TranslatorError> {
-        Self::load_with_modes(
-            model_path,
-            intra_threads,
-            PrecisionMode::Low,
-            MemoryMode::High,
-        )
+    pub fn load_conv(model_path: &Path, threading: Threading) -> Result<Self, TranslatorError> {
+        Self::load_with_modes(model_path, threading, PrecisionMode::Low, MemoryMode::High)
     }
 
     pub fn load_with_modes(
         model_path: &Path,
-        intra_threads: usize,
+        threading: Threading,
         precision: PrecisionMode,
         memory: MemoryMode,
     ) -> Result<Self, TranslatorError> {
-        let config = InferenceConfig::new()
-            .with_threads(intra_threads as i32)
+        let config = threading
+            .config()
             .with_precision(precision)
             .with_memory(memory);
-        let engine = InferenceEngine::from_file(model_path, Some(config)).map_err(|error| {
+        let engine = InferenceEngine::from_file(model_path, config).map_err(|error| {
             TranslatorError::new(
                 TranslatorErrorKind::Internal,
                 format!(

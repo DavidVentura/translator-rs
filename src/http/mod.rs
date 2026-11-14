@@ -13,6 +13,8 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
+use translator_core::thread_priority::BackgroundPriority;
+
 use crate::font_provider::FontProvider;
 use crate::{BackgroundMode, TranslatorSession};
 
@@ -106,6 +108,9 @@ pub fn start(
     host: Arc<dyn ServerHost>,
     fonts: Arc<dyn FontProvider + Send + Sync>,
 ) -> Result<HttpServer, StartError> {
+    // rouille's accept and worker threads inherit the priority of the thread
+    // that creates them, which on Android may be the raised-priority main thread.
+    let _priority = BackgroundPriority::enter();
     let addr = SocketAddr::new(config.bind.ip(), config.port);
     let store = store::FileStore::open(config.output_dir.as_ref())
         .map_err(|error| StartError(format!("cannot use output dir: {error}")))?;

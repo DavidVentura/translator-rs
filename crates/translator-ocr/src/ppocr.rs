@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,7 +12,7 @@ use imageproc::point::Point;
 use rayon::ThreadPool;
 use rayon::prelude::*;
 
-use crate::mnn_inference::MnnSession;
+use crate::mnn_inference::{MnnSession, Threading};
 use translator_core::api::{TranslatorError, TranslatorErrorKind};
 use translator_core::catalog::PpocrScript;
 
@@ -253,7 +254,10 @@ impl PpocrInkModel {
         let n = rayon::current_num_threads().clamp(1, 8);
         let mut sessions = Vec::with_capacity(n);
         for _ in 0..n {
-            sessions.push(Mutex::new(MnnSession::load_conv(model_path, 1)?));
+            sessions.push(Mutex::new(MnnSession::load_conv(
+                model_path,
+                Threading::Single,
+            )?));
         }
         Ok(Self { sessions })
     }
@@ -501,18 +505,19 @@ impl PpocrEngine {
         classifier_path: Option<&Path>,
         textline_orientation_path: Option<&Path>,
         recognizer_specs: Vec<PpocrRecognizerSpec>,
-        det_intra_threads: usize,
+        inference_threads: NonZeroUsize,
         ink_path: Option<&Path>,
     ) -> Result<Self, TranslatorError> {
+        let pinned = Threading::Pinned(inference_threads);
         // Det is one big graph and benefits from intra-session threading. Rec models are loaded
         // lazily per script so auto mode can route strips to multiple scripts without
         // constructing every recognizer up front.
-        let detector = PpocrDetector::load(det_path, det_intra_threads)?;
+        let detector = PpocrDetector::load(det_path, pinned)?;
         let classifier = classifier_path
-            .map(PpocrScriptClassifier::load)
+            .map(|path| PpocrScriptClassifier::load(path, pinned))
             .transpose()?;
         let textline_orientation = textline_orientation_path
-            .map(PpocrTextlineOrientationClassifier::load)
+            .map(|path| PpocrTextlineOrientationClassifier::load(path, pinned))
             .transpose()?;
         let recognizers = recognizer_specs
             .into_iter()
@@ -1835,8 +1840,8 @@ struct DetBox {
 }
 
 impl PpocrDetector {
-    fn load(model_path: &Path, intra_threads: usize) -> Result<Self, TranslatorError> {
-        let session = MnnSession::load(model_path, intra_threads)?;
+    fn load(model_path: &Path, threading: Threading) -> Result<Self, TranslatorError> {
+        let session = MnnSession::load(model_path, threading)?;
         let probe = vec![0.0f32; 3 * 64 * 64];
         let (_, out_shape) = session.run(&probe, &[1, 3, 64, 64])?;
         if out_shape.len() < 4 {
@@ -2012,8 +2017,8 @@ impl PpocrDetector {
 }
 
 impl PpocrScriptClassifier {
-    fn load(model_path: &Path) -> Result<Self, TranslatorError> {
-        let session = MnnSession::load(model_path, 4)?;
+    fn load(model_path: &Path, threading: Threading) -> Result<Self, TranslatorError> {
+        let session = MnnSession::load(model_path, threading)?;
         Ok(Self { session })
     }
 
@@ -2047,8 +2052,8 @@ impl PpocrScriptClassifier {
 }
 
 impl PpocrTextlineOrientationClassifier {
-    fn load(model_path: &Path) -> Result<Self, TranslatorError> {
-        let session = MnnSession::load(model_path, 4)?;
+    fn load(model_path: &Path, threading: Threading) -> Result<Self, TranslatorError> {
+        let session = MnnSession::load(model_path, threading)?;
         Ok(Self { session })
     }
 
@@ -2513,7 +2518,7 @@ impl PpocrRecognizer {
     fn load(model_path: &Path, keys_path: &Path) -> Result<Self, TranslatorError> {
         let mut sessions = Vec::with_capacity(REC_PARALLELISM);
         for _ in 0..REC_PARALLELISM {
-            sessions.push(Mutex::new(MnnSession::load(model_path, 1)?));
+            sessions.push(Mutex::new(MnnSession::load(model_path, Threading::Single)?));
         }
         let charset = load_charset(keys_path)?;
         let pool = rayon::ThreadPoolBuilder::new()

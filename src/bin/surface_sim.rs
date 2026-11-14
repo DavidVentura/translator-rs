@@ -715,7 +715,7 @@ fn main() {
             model_path: rec_latin_model,
             keys_path: rec_latin_keys,
         }],
-        2,
+        std::num::NonZeroUsize::new(2).expect("non-zero thread count"),
         None,
     ) {
         Ok(e) => e,

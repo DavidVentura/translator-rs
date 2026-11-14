@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 
 use piper_rs::{
-    Backend, CoquiVitsModel, CotoviaVitsModel, Espeak, GlowTtsHifiganModel, KokoroLanguage,
-    KokoroMnnModel, MmsModel, PiperModel, SherpaVitsModel,
+    CoquiVitsModel, CotoviaVitsModel, Espeak, GlowTtsHifiganModel, KokoroLanguage, KokoroMnnModel,
+    MmsModel, PiperModel, SherpaVitsModel,
 };
 use serde::Deserialize;
 use translator::tts::{
@@ -77,6 +77,14 @@ struct PackFile {
 struct BatchTotals {
     succeeded: usize,
     failed: usize,
+}
+
+// Samples render several packs at once, so each model gets a few threads
+// rather than the whole machine.
+fn sample_inference(threads: usize) -> piper_rs::InferenceConfig {
+    piper_rs::InferenceConfig::new(
+        std::num::NonZeroUsize::new(threads).expect("non-zero thread count"),
+    )
 }
 
 fn main() {
@@ -537,7 +545,7 @@ fn synthesize_piper(
         file.name.ends_with(".onnx.json")
     })?;
 
-    let mut model = PiperModel::new(&model_path, &config_path, &Backend::Cpu)
+    let mut model = PiperModel::new(&model_path, &config_path, &sample_inference(2))
         .map_err(|err| format!("Failed to load Piper model `{pack_key}`: {err}"))?;
     let speaker_id = model
         .voices()
@@ -580,7 +588,7 @@ fn synthesize_cotovia(
     let lexicon_path = find_file_path(pack_key, catalog, bucket_dir, |file| {
         file.name.ends_with("lexicon.txt.zst")
     })?;
-    let mut model = CotoviaVitsModel::new(&model_path, &lexicon_path, &Backend::Cpu)
+    let mut model = CotoviaVitsModel::new(&model_path, &lexicon_path, &sample_inference(2))
         .map_err(|err| format!("Failed to load Cotovia VITS model `{pack_key}`: {err}"))?;
     // cotovia_vits tokenizes internally; synthesize the whole sample text.
     model
@@ -603,9 +611,13 @@ fn synthesize_glowtts_hifigan(
     let lexicon_path = find_file_path(pack_key, catalog, bucket_dir, |file| {
         file.name.ends_with("lexicon.bin")
     })?;
-    let mut model =
-        GlowTtsHifiganModel::new(&model_path, &vocoder_path, &lexicon_path, &Backend::Cpu)
-            .map_err(|err| format!("Failed to load GlowTTS + HiFiGAN model `{pack_key}`: {err}"))?;
+    let mut model = GlowTtsHifiganModel::new(
+        &model_path,
+        &vocoder_path,
+        &lexicon_path,
+        &sample_inference(2),
+    )
+    .map_err(|err| format!("Failed to load GlowTTS + HiFiGAN model `{pack_key}`: {err}"))?;
     model
         .synthesize(text, None, None)
         .map_err(|err| format!("Failed to synthesize GlowTTS + HiFiGAN voice `{pack_key}`: {err}"))
@@ -626,7 +638,7 @@ fn synthesize_mimic3(
         file.name.ends_with(".onnx.json")
     })?;
 
-    let mut model = PiperModel::from_mimic3(&model_path, &config_path, &Backend::Cpu)
+    let mut model = PiperModel::from_mimic3(&model_path, &config_path, &sample_inference(2))
         .map_err(|err| format!("Failed to load Mimic3 model `{pack_key}`: {err}"))?;
     let speaker_id = model
         .voices()
@@ -672,7 +684,7 @@ fn synthesize_mms(
         file.name == "tokens.txt"
     })?;
 
-    let mut model = MmsModel::new(&model_path, &tokens_path, language, &Backend::Cpu)
+    let mut model = MmsModel::new(&model_path, &tokens_path, language, &sample_inference(2))
         .map_err(|err| format!("Failed to load MMS model `{pack_key}`: {err}"))?;
 
     let plan = plan_for_text("MMS", pack_key, BoundaryPauses::NONE, text, |t| {
@@ -709,7 +721,7 @@ fn synthesize_coqui(
         .as_deref()
         .ok_or_else(|| format!("Pack `{pack_key}` is missing `language`"))?;
 
-    let mut model = CoquiVitsModel::new(&model_path, &config_path, language, &Backend::Cpu)
+    let mut model = CoquiVitsModel::new(&model_path, &config_path, language, &sample_inference(2))
         .map_err(|err| format!("Failed to load Coqui VITS model `{pack_key}`: {err}"))?;
     let speaker_id = model
         .voices()
@@ -746,7 +758,7 @@ fn synthesize_sherpa(
         file.name == "config.json"
     })?;
 
-    let mut model = SherpaVitsModel::new(&model_path, &config_path, &Backend::Cpu)
+    let mut model = SherpaVitsModel::new(&model_path, &config_path, &sample_inference(2))
         .map_err(|err| format!("Failed to load Sherpa VITS model `{pack_key}`: {err}"))?;
 
     let plan = plan_for_text("Sherpa VITS", pack_key, BoundaryPauses::NONE, text, |t| {
@@ -786,8 +798,13 @@ fn synthesize_kokoro_mnn(
     let language =
         KokoroLanguage::from_locale(locale).map_err(|err| format!("Pack `{pack_key}`: {err}"))?;
 
-    let mut model = KokoroMnnModel::new(&model_path, &voices_path, language)
-        .map_err(|err| format!("Failed to load Kokoro model `{pack_key}`: {err}"))?;
+    let mut model = KokoroMnnModel::new(
+        &model_path,
+        &voices_path,
+        language,
+        &sample_inference(4).with_memory(piper_rs::MemoryMode::Low),
+    )
+    .map_err(|err| format!("Failed to load Kokoro model `{pack_key}`: {err}"))?;
 
     load_kokoro_language_support(&mut model, pack_key, language, catalog, bucket_dir)?;
 

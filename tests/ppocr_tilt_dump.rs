@@ -54,8 +54,15 @@ fn dump_tilt_for_real_image() {
         model_path: rec_path.clone(),
         keys_path: keys_path.clone(),
     };
-    let engine = PpocrEngine::load(&det_path, None, None, vec![recognizer_spec], 1, None)
-        .expect("load ppocr");
+    let engine = PpocrEngine::load(
+        &det_path,
+        None,
+        None,
+        vec![recognizer_spec],
+        std::num::NonZeroUsize::new(1).expect("non-zero thread count"),
+        None,
+    )
+    .expect("load ppocr");
     let det_boxes = engine
         .detect_only_image(&dyn_image, PpocrProfile::Still)
         .expect("detection succeeds");
