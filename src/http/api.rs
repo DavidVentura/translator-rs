@@ -543,9 +543,9 @@ impl Api {
         } else {
             Some(languages.require("source", &form.source)?)
         };
-        if format == DocumentFormat::Txt && from.is_none() {
+        if format.requires_source() && from.is_none() {
             return Err(ApiError::bad_request(
-                "'source' is required for text documents",
+                "'source' is required for text documents and subtitles",
             ));
         }
         if let Some(from) = &from {
@@ -701,6 +701,7 @@ fn read_file_form(request: &Request) -> Result<FileForm, ApiError> {
 fn document_mime(format: DocumentFormat) -> &'static str {
     match format {
         DocumentFormat::Txt => "text/plain",
+        DocumentFormat::Srt => "application/x-subrip",
         #[cfg(feature = "odt")]
         DocumentFormat::Odt => "application/vnd.oasis.opendocument.text",
         #[cfg(feature = "epub")]

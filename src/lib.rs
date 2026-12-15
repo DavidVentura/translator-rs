@@ -101,6 +101,7 @@ pub use translator_core::settings;
 pub use translator_core::tts;
 #[cfg(feature = "dictionary")]
 pub use translator_dictionary::tarkka;
+pub use translator_doc::srt;
 pub use translator_doc::txt;
 #[cfg(feature = "raster")]
 pub use translator_raster::overlay;

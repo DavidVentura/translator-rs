@@ -16,6 +16,7 @@ use crate::{LanguageCode, TranslatorSession};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocumentFormat {
     Txt,
+    Srt,
     #[cfg(feature = "odt")]
     Odt,
     #[cfg(feature = "epub")]
@@ -27,6 +28,7 @@ pub enum DocumentFormat {
 impl DocumentFormat {
     pub const ALL: &'static [DocumentFormat] = &[
         DocumentFormat::Txt,
+        DocumentFormat::Srt,
         #[cfg(feature = "odt")]
         DocumentFormat::Odt,
         #[cfg(feature = "epub")]
@@ -38,6 +40,7 @@ impl DocumentFormat {
     pub fn extension(self) -> &'static str {
         match self {
             DocumentFormat::Txt => "txt",
+            DocumentFormat::Srt => "srt",
             #[cfg(feature = "odt")]
             DocumentFormat::Odt => "odt",
             #[cfg(feature = "epub")]
@@ -45,6 +48,11 @@ impl DocumentFormat {
             #[cfg(feature = "pdf")]
             DocumentFormat::Pdf => "pdf",
         }
+    }
+
+    /// Plain-text formats carry no structure to detect the language over.
+    pub fn requires_source(self) -> bool {
+        matches!(self, DocumentFormat::Txt | DocumentFormat::Srt)
     }
 
     /// Formats this build can translate; a format compiled out is unknown here.
@@ -119,22 +127,13 @@ pub enum PdfImages {
 }
 
 pub struct DocumentOptions<'a> {
-    /// `None` lets odt/epub/pdf detect the source per fragment; txt has no
-    /// structure to detect over and requires it.
+    /// `None` lets odt/epub/pdf detect the source per fragment; txt and srt
+    /// have no structure to detect over and require it.
     pub forced_source_code: Option<&'a str>,
     pub target_code: &'a str,
     pub pdf_images: PdfImages,
     pub txt_layout: TxtLayout,
     pub fonts: &'a (dyn FontProvider + Send + Sync),
-}
-
-fn installed_languages(session: &TranslatorSession) -> Vec<ScriptedLanguage> {
-    session
-        .language_rows()
-        .into_iter()
-        .filter(|row| row.availability.translator_files() || row.language.is_english())
-        .map(|row| row.language.scripted())
-        .collect()
 }
 
 pub fn translate_document_bytes(
@@ -174,7 +173,7 @@ pub fn translate_document_bytes(
                 "target language {target_code} is not in the catalog"
             ))
         })?;
-    let available = installed_languages(session);
+    let available = session.installed_languages();
     check_cancelled()?;
 
     let output_bytes = match format {
@@ -198,6 +197,26 @@ pub fn translate_document_bytes(
                 crate::txt::TxtTranslateError::Translation(message) => {
                     DocumentError::Other(format!("failed to translate text: {message}"))
                 }
+            })?
+            .into_bytes()
+        }
+        DocumentFormat::Srt => {
+            let source_code = options.forced_source_code.ok_or_else(|| {
+                DocumentError::Other("source language is required for subtitles".to_string())
+            })?;
+            let text = String::from_utf8(input_bytes).map_err(|error| {
+                DocumentError::Other(format!("subtitle file is not UTF-8: {error}"))
+            })?;
+            crate::srt::translate_srt_with_progress(
+                session,
+                &text,
+                source_code,
+                target_code,
+                report_text,
+            )
+            .map_err(|error| match error {
+                crate::srt::SrtTranslateError::Cancelled => DocumentError::Cancelled,
+                other => DocumentError::Other(format!("failed to translate subtitles: {other}")),
             })?
             .into_bytes()
         }

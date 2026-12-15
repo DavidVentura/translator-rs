@@ -248,11 +248,14 @@ impl TranslatorSession {
         build_language_overview(&self.snapshot())
     }
 
-    /// Every available language paired with its catalog script, for callers
-    /// that pick fonts or detect a source language.
-    pub fn available_languages(&self) -> Vec<translator_core::api::ScriptedLanguage> {
+    /// Languages text can be translated from or into, paired with their
+    /// catalog script: the candidates for source detection. A detected
+    /// language without a model has no translation plan, so offering every
+    /// catalog language would silently drop text detected as one of them.
+    pub fn installed_languages(&self) -> Vec<translator_core::api::ScriptedLanguage> {
         self.language_rows()
             .into_iter()
+            .filter(|row| row.availability.translator_files() || row.language.is_english())
             .map(|row| row.language.scripted())
             .collect()
     }
@@ -1000,9 +1003,9 @@ impl translator_live::live_session::LiveOcrHost for TranslatorSession {
     }
 
     fn available_language_codes(&self) -> Vec<LanguageCode> {
-        self.language_rows()
+        self.installed_languages()
             .into_iter()
-            .map(|row| LanguageCode::from(row.language.code.as_str()))
+            .map(|language| language.code)
             .collect()
     }
 }

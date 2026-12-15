@@ -647,11 +647,21 @@ impl LiveTrackerPipeline {
         pipeline
     }
 
+    /// Anchors hold the OCR and translation made under the old languages and
+    /// a refresh only re-tracks them, so a change resets the pipeline and the
+    /// next acquire rebuilds the overlay in the new languages.
     pub fn set_languages(&self, from: &str, to: &str, is_auto_source: bool) {
-        if let Ok(mut cfg) = self.config.lock() {
+        let changed = {
+            let mut cfg = self.config.lock().expect("pipeline config poisoned");
+            let changed =
+                cfg.from_lang != from || cfg.to_lang != to || cfg.is_auto_source != is_auto_source;
             cfg.from_lang = from.to_string();
             cfg.to_lang = to.to_string();
             cfg.is_auto_source = is_auto_source;
+            changed
+        };
+        if changed {
+            self.reset();
         }
     }
 
