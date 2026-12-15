@@ -1508,6 +1508,11 @@ fn pulc_strip_eligible(
         && crop.width() >= PULC_MIN_STRIP_WIDTH
         && crop.height() >= PULC_MIN_STRIP_HEIGHT
         && crop_area >= PULC_MIN_STRIP_AREA
+        // PULC resizes to a fixed 2:1 input, so a narrower strip is stretched sideways into
+        // shapes it never trained on; those are where its confident wrong labels (icons as
+        // `chinese`) come from, and one such label defeats page-level routing.
+        && u64::from(crop.width()) * u64::from(PULC_HEIGHT)
+            >= u64::from(crop.height()) * u64::from(PULC_WIDTH)
 }
 
 fn crop_dynamic(image: &DynamicImage, rect: &PpocrRect) -> DynamicImage {
@@ -3791,7 +3796,44 @@ fn bilinear_rgb(img: &RgbImage, x: f32, y: f32) -> Rgb<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{contour_strip_warp, eval_quadratic, oriented_boxes_from_contour};
+    use super::{
+        contour_strip_warp, eval_quadratic, oriented_boxes_from_contour, pulc_strip_eligible,
+    };
+
+    fn strip_box(width: u32, height: u32) -> translator_core::ocr::DetectedTextBox {
+        let oriented = translator_core::ocr::OrientedRect {
+            cx: width as f32 / 2.0,
+            cy: height as f32 / 2.0,
+            width: width as f32,
+            height: height as f32,
+            angle_radians: 0.0,
+        };
+        translator_core::ocr::DetectedTextBox {
+            rect: translator_core::ocr::Rect {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            },
+            oriented_box: oriented,
+            tight_box: oriented,
+            contour: Vec::new(),
+            score: 1.0,
+        }
+    }
+
+    #[test]
+    fn pulc_skips_strips_narrower_than_its_input_aspect() {
+        let image_area = 1000.0 * 1000.0;
+        let eligible = |width: u32, height: u32| {
+            let crop = image::DynamicImage::new_rgb8(width, height);
+            pulc_strip_eligible(&strip_box(width, height), &crop, image_area)
+        };
+        assert!(!eligible(60, 60), "square icon");
+        assert!(!eligible(78, 40), "just under 2:1");
+        assert!(eligible(80, 40), "exactly 2:1");
+        assert!(eligible(600, 40), "text line");
+    }
 
     /// Closed-polygon contour of a curved text band: a centerline that bows by
     /// `bow` pixels (parabolic, minimum at the centre) across width `w`, with a
