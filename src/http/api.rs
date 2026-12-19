@@ -13,6 +13,7 @@ use crate::api::ScriptedLanguage;
 use crate::catalog::language_rows_in_snapshot;
 use crate::document::{DocumentFormat, DocumentOptions, PdfImages, translate_document_bytes};
 use crate::font_provider::FontProvider;
+use crate::html_translate;
 use crate::language::Language;
 use crate::language_detect::detect_language_robust_code;
 use crate::txt::TxtLayout;
@@ -351,8 +352,12 @@ impl Api {
         };
         let to = languages.require("target", target)?;
         let (from, detected) = if source == AUTO_SOURCE {
+            let sample = match format {
+                OutputFormat::Text => query.joined(),
+                OutputFormat::Html => html_translate::translatable_text(query.texts()),
+            };
             let detected = languages
-                .detect(&query.joined())
+                .detect(&sample)
                 .ok_or_else(|| ApiError::bad_request("could not detect source language"))?;
             (detected.clone(), Some(detected))
         } else {

@@ -54,6 +54,14 @@ pub fn prepare(fragments: &[String]) -> (PreparedHtml, Vec<String>) {
     (PreparedHtml { fragments: parsed }, all_texts)
 }
 
+/// The text a translation of `fragments` would read, without markup or
+/// opted-out subtrees, so language detection sees what gets translated rather
+/// than tag names, attributes and `translate="no"` content.
+pub fn translatable_text(fragments: &[String]) -> String {
+    let (_prepared, texts) = prepare(fragments);
+    texts.join("\n")
+}
+
 /// Convenience: parse, translate via the supplied closure, reassemble. The
 /// closure receives the per-scope flat texts and must return one
 /// `TranslationWithAlignment` per input in the same order.
@@ -378,6 +386,15 @@ mod tests {
             vec!["Buy a  today".to_string()],
             "translate=no on an inline element keeps scope continuity"
         );
+    }
+
+    #[test]
+    fn translatable_text_drops_markup_and_opted_out_content() {
+        let input = vec![
+            r#"<p>Le <b>chat</b> <a href="https://example.com/the-cat">noir</a></p>"#.to_string(),
+            r#"<p>dort <span translate="no">nostr:npub1xyz</span></p>"#.to_string(),
+        ];
+        assert_eq!(translatable_text(&input), "Le chat noir\ndort ");
     }
 
     #[test]
