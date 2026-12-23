@@ -4,11 +4,12 @@ use tinyasr::SAMPLE_RATE;
 use tinyasr::lid::{Mode, Model};
 
 use crate::event::TranscriptionError;
-use crate::inbox::{Inbox, InputEnd, Next};
-use crate::live::{SpeechModel, read_model_file};
+use crate::live::{Opening, SpeechModel, read_model_file};
 
 const SECOND: usize = SAMPLE_RATE as usize;
 const LISTEN_STEP_SAMPLES: usize = SECOND / 4;
+const FIRST_GUESS_SPEECH_SAMPLES: usize = SECOND / 2;
+const MIN_RELIABLE_SPEECH_SAMPLES: usize = SECOND;
 const MAX_SPEECH_SAMPLES: usize = 4 * SECOND;
 // Shorter speech too often looks like a language nobody asked for.
 const MIN_REFUSABLE_SPEECH_SAMPLES: usize = 2 * SECOND;
@@ -34,16 +35,10 @@ pub struct LanguageDetection {
     pub candidates: Vec<SpeechCandidate>,
 }
 
-pub(crate) struct Opening {
-    pub(crate) audio: Vec<f32>,
-    pub(crate) skipped_samples: usize,
-    pub(crate) end: Option<InputEnd>,
-}
-
-pub(crate) enum Identified {
-    Candidate(SpeechCandidate, Opening),
-    // The input ended, or was cancelled, before anyone spoke.
-    Silence(Option<InputEnd>),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Certainty {
+    Leaning,
+    Settled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,16 +50,28 @@ enum MoreSpeech {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Verdict {
     Accept,
+    Lean,
     Refuse,
     KeepListening,
 }
 
 fn verdict(candidate: f32, foreign: f32, speech_samples: usize, more: MoreSpeech) -> Verdict {
+    if more == MoreSpeech::Expected && speech_samples < MIN_RELIABLE_SPEECH_SAMPLES {
+        return if candidate >= CONFIDENT {
+            Verdict::Lean
+        } else {
+            Verdict::KeepListening
+        };
+    }
     if candidate >= CONFIDENT {
         return Verdict::Accept;
     }
     if more == MoreSpeech::Expected && speech_samples < MAX_SPEECH_SAMPLES {
-        return Verdict::KeepListening;
+        return if candidate > foreign {
+            Verdict::Lean
+        } else {
+            Verdict::KeepListening
+        };
     }
     if speech_samples >= MIN_REFUSABLE_SPEECH_SAMPLES && foreign > FOREIGN {
         return Verdict::Refuse;
@@ -88,60 +95,96 @@ fn load_identifier(detection: &LanguageDetection) -> Result<Model, Transcription
     Ok(model)
 }
 
-pub(crate) fn identify(
-    detection: &LanguageDetection,
-    inbox: &Inbox,
-) -> Result<Identified, TranscriptionError> {
-    let model = load_identifier(detection)?;
-    let mut audio: Vec<f32> = Vec::new();
-    let mut skipped_samples = 0;
-    let mut unheard_samples = 0;
-    let mut next_check = SECOND;
-    loop {
-        let end = match inbox.next() {
-            Next::Audio(samples) => {
-                unheard_samples += samples.len();
-                audio.extend(samples);
-                None
-            }
-            Next::End(end) => Some(end),
-            Next::Closed => return Ok(Identified::Silence(None)),
-        };
-        if end.is_none() && unheard_samples < LISTEN_STEP_SAMPLES {
-            continue;
-        }
-        unheard_samples = 0;
+pub(crate) struct Identifier<'a> {
+    detection: &'a LanguageDetection,
+    model: Model,
+    audio: Vec<f32>,
+    skipped_samples: usize,
+    unheard_samples: usize,
+    next_check: usize,
+}
 
-        let ranges = model
-            .speech_ranges(&audio)
-            .expect("the identifier was loaded with a VAD");
-        let Some(&(_, speech_end)) = ranges.last() else {
-            if end.is_some() {
-                return Ok(Identified::Silence(end));
-            }
-            let silence = audio.len().saturating_sub(KEPT_SILENCE_SAMPLES);
-            audio.drain(..silence);
-            skipped_samples += silence;
-            continue;
+impl<'a> Identifier<'a> {
+    pub(crate) fn load(detection: &'a LanguageDetection) -> Result<Self, TranscriptionError> {
+        Ok(Self {
+            detection,
+            model: load_identifier(detection)?,
+            audio: Vec::new(),
+            skipped_samples: 0,
+            unheard_samples: 0,
+            next_check: FIRST_GUESS_SPEECH_SAMPLES,
+        })
+    }
+
+    pub(crate) fn opening(&self) -> Opening {
+        Opening {
+            audio: self.audio.clone(),
+            skipped_samples: self.skipped_samples,
+        }
+    }
+
+    // None while there is nothing new to say about the language.
+    pub(crate) fn hear(
+        &mut self,
+        samples: &[f32],
+    ) -> Result<Option<(&'a SpeechCandidate, Certainty)>, TranscriptionError> {
+        self.audio.extend(samples);
+        self.unheard_samples += samples.len();
+        if self.unheard_samples < LISTEN_STEP_SAMPLES {
+            return Ok(None);
+        }
+        self.unheard_samples = 0;
+
+        let Some((speech, speech_end)) = self.speech() else {
+            let silence = self.audio.len().saturating_sub(KEPT_SILENCE_SAMPLES);
+            self.audio.drain(..silence);
+            self.skipped_samples += silence;
+            return Ok(None);
         };
-        let speech = ranges
-            .iter()
-            .flat_map(|&(start, end)| &audio[start..end])
-            .copied()
-            .collect::<Vec<_>>();
-        let more = if end.is_some() || audio.len() - speech_end >= PAUSE_SAMPLES {
+        let more = if self.audio.len() - speech_end >= PAUSE_SAMPLES {
             MoreSpeech::Unlikely
         } else {
             MoreSpeech::Expected
         };
-        if more == MoreSpeech::Expected && speech.len() < next_check {
-            continue;
+        if more == MoreSpeech::Expected && speech.len() < self.next_check {
+            return Ok(None);
         }
-        next_check = (speech.len() / SECOND + 1) * SECOND;
+        self.next_check = (speech.len() / SECOND + 1) * SECOND;
+        self.judge(&speech, more)
+    }
 
-        let probabilities = model.predict(&speech, Mode::Fast);
-        let allowed = detection
-            .candidates
+    // None when nobody spoke.
+    pub(crate) fn conclude(&self) -> Result<Option<&'a SpeechCandidate>, TranscriptionError> {
+        let Some((speech, _)) = self.speech() else {
+            return Ok(None);
+        };
+        let judged = self.judge(&speech, MoreSpeech::Unlikely)?;
+        Ok(judged.map(|(candidate, _)| candidate))
+    }
+
+    fn speech(&self) -> Option<(Vec<f32>, usize)> {
+        let ranges = self
+            .model
+            .speech_ranges(&self.audio)
+            .expect("the identifier was loaded with a VAD");
+        let &(_, speech_end) = ranges.last()?;
+        let speech = ranges
+            .iter()
+            .flat_map(|&(start, end)| &self.audio[start..end])
+            .copied()
+            .collect();
+        Some((speech, speech_end))
+    }
+
+    fn judge(
+        &self,
+        speech: &[f32],
+        more: MoreSpeech,
+    ) -> Result<Option<(&'a SpeechCandidate, Certainty)>, TranscriptionError> {
+        let model = &self.model;
+        let candidates = &self.detection.candidates;
+        let probabilities = model.predict(speech, Mode::Fast);
+        let allowed = candidates
             .iter()
             .map(|candidate| candidate.model.language.as_str())
             .collect::<Vec<_>>();
@@ -154,7 +197,7 @@ pub(crate) fn identify(
                 .map_or(0.0, |index| restricted[index])
         };
         let mut best: Option<(&SpeechCandidate, f32)> = None;
-        for candidate in &detection.candidates {
+        for candidate in candidates {
             let probability = probability_of(base_language(candidate.model.language.as_str()));
             if best.is_none_or(|(_, highest)| probability > highest) {
                 best = Some((candidate, probability));
@@ -163,26 +206,16 @@ pub(crate) fn identify(
         let (candidate, probability) = best.expect("detection has candidates");
         let foreign = probability_of(OTHER_LANGUAGE);
         match verdict(probability, foreign, speech.len(), more) {
-            Verdict::KeepListening => {}
-            Verdict::Accept => {
-                return Ok(Identified::Candidate(
-                    candidate.clone(),
-                    Opening {
-                        audio,
-                        skipped_samples,
-                        end,
-                    },
-                ));
-            }
-            Verdict::Refuse => {
-                return Err(TranscriptionError::NoModelForLanguage {
-                    language: model
-                        .top(&probabilities, 1)
-                        .first()
-                        .map(|(code, _)| code.to_string())
-                        .filter(|code| code != OTHER_LANGUAGE),
-                });
-            }
+            Verdict::KeepListening => Ok(None),
+            Verdict::Lean => Ok(Some((candidate, Certainty::Leaning))),
+            Verdict::Accept => Ok(Some((candidate, Certainty::Settled))),
+            Verdict::Refuse => Err(TranscriptionError::NoModelForLanguage {
+                language: model
+                    .top(&probabilities, 1)
+                    .first()
+                    .map(|(code, _)| code.to_string())
+                    .filter(|code| code != OTHER_LANGUAGE),
+            }),
         }
     }
 }
@@ -196,6 +229,30 @@ mod tests {
         assert_eq!(
             verdict(0.85, 0.1, SECOND, MoreSpeech::Expected),
             Verdict::Accept
+        );
+    }
+
+    #[test]
+    fn a_match_in_very_little_speech_is_at_most_a_guess() {
+        assert_eq!(
+            verdict(0.95, 0.01, SECOND / 2, MoreSpeech::Expected),
+            Verdict::Lean
+        );
+        assert_eq!(
+            verdict(0.7, 0.2, SECOND / 2, MoreSpeech::Expected),
+            Verdict::KeepListening
+        );
+    }
+
+    #[test]
+    fn a_language_less_likely_than_a_foreign_one_is_not_guessed() {
+        assert_eq!(
+            verdict(0.5, 0.4, 2 * SECOND, MoreSpeech::Expected),
+            Verdict::Lean
+        );
+        assert_eq!(
+            verdict(0.4, 0.5, 2 * SECOND, MoreSpeech::Expected),
+            Verdict::KeepListening
         );
     }
 

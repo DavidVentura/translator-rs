@@ -93,6 +93,8 @@ impl std::error::Error for PushError {}
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum TranscriptionEvent {
+    // Can come again when more speech changes the guess: the words so far are
+    // then replaced by the ones that follow.
     LanguageDetected { language_code: String },
     Committed { words: Vec<TranscribedWord> },
     Partial { words: Vec<TranscribedWord> },

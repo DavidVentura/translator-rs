@@ -299,7 +299,16 @@ fn detects_which_installed_language_is_spoken() {
         install_from_bucket(&session, &bucket, plan);
     }
 
-    let french = detect_and_transcribe(&session, "samples/fr/siwis_medium.wav");
+    let silence = vec![0.0; 10 * SAMPLE_RATE as usize];
+    let after_silence = |path: &str| {
+        silence
+            .iter()
+            .copied()
+            .chain(sample(path))
+            .collect::<Vec<_>>()
+    };
+
+    let french = detect_and_transcribe(&session, &after_silence("samples/fr/siwis_medium.wav"));
     assert_eq!(
         french.first(),
         Some(&TranscriptionEvent::LanguageDetected {
@@ -320,7 +329,23 @@ fn detects_which_installed_language_is_spoken() {
     assert!(text.starts_with("un arcenciel"), "{text}");
     assert!(words[0].start_seconds >= 9.5, "{:?}", words[0]);
 
-    let spanish = detect_and_transcribe(&session, "samples/es/davefx_medium.wav");
+    let mut french_then_english = sample("samples/fr/siwis_medium.wav");
+    french_then_english.truncate(SAMPLE_RATE as usize * 850 / 1000);
+    french_then_english.extend(sample("samples/en/hfc_female_medium.wav"));
+    let corrected = detect_and_transcribe(&session, &french_then_english);
+    let guesses = corrected
+        .iter()
+        .filter_map(|event| match event {
+            TranscriptionEvent::LanguageDetected { language_code } => Some(language_code.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(guesses, ["fr", "en"]);
+    let text = normalized(&committed_text(&corrected));
+    assert!(text.contains("is a meteorological phenomenon"), "{text}");
+    assert_eq!(corrected.last(), Some(&TranscriptionEvent::Finished));
+
+    let spanish = detect_and_transcribe(&session, &after_silence("samples/es/davefx_medium.wav"));
     assert_eq!(
         spanish,
         [TranscriptionEvent::Failed {
@@ -331,18 +356,29 @@ fn detects_which_installed_language_is_spoken() {
     );
 }
 
-fn detect_and_transcribe(session: &TranslatorSession, path: &str) -> Vec<TranscriptionEvent> {
+// Only what follows the last detected language counts.
+fn committed_text(events: &[TranscriptionEvent]) -> String {
+    let start = events
+        .iter()
+        .rposition(|event| matches!(event, TranscriptionEvent::LanguageDetected { .. }))
+        .expect("a language was detected");
+    transcript_text(
+        events[start..]
+            .iter()
+            .filter_map(|event| match event {
+                TranscriptionEvent::Committed { words } => Some(words),
+                _ => None,
+            })
+            .flatten(),
+    )
+}
+
+fn detect_and_transcribe(session: &TranslatorSession, speech: &[f32]) -> Vec<TranscriptionEvent> {
     let (listener, events) = listener();
     let live = session
         .start_transcription_detecting("en", &["fr".to_string()], listener)
         .expect("start");
-    let silence = vec![0.0; 10 * SAMPLE_RATE as usize];
-    for chunk in silence
-        .into_iter()
-        .chain(sample(path))
-        .collect::<Vec<_>>()
-        .chunks(CHUNK_SAMPLES)
-    {
+    for chunk in speech.chunks(CHUNK_SAMPLES) {
         // A refused language ends the input early.
         if live.push(chunk).is_err() {
             break;

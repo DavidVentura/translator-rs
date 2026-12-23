@@ -10,7 +10,7 @@ use translator_core::thread_priority::BackgroundPriority;
 use crate::event::{
     PushError, TranscribedWord, TranscriptionError, TranscriptionEvent, TranscriptionListener,
 };
-use crate::identify::{Identified, LanguageDetection, Opening, identify};
+use crate::identify::{Certainty, Identifier, LanguageDetection, SpeechCandidate};
 use crate::inbox::{BATCH_SAMPLES, Inbox, InputEnd, Next};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,42 +93,93 @@ fn ending(end: InputEnd) -> Result<(), TranscriptionError> {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Opening {
+    pub(crate) audio: Vec<f32>,
+    pub(crate) skipped_samples: usize,
+}
+
+enum Outcome<'a> {
+    Ended,
+    // The input's end is set when it ended before the switch.
+    Switched(&'a SpeechCandidate, Certainty, Option<InputEnd>),
+}
+
+// Keeps identifying the language while its best guess is already being transcribed.
+struct Watch<'w, 'a> {
+    identifier: &'w mut Identifier<'a>,
+    guess: &'a SpeechCandidate,
+}
+
 fn run(
     spoken: SpokenLanguage,
     threads: NonZeroUsize,
     inbox: &Inbox,
     emit: &impl Fn(TranscriptionEvent),
 ) -> Result<(), TranscriptionError> {
-    let detection = match spoken {
+    match spoken {
         SpokenLanguage::Known(model) => {
-            let opening = Opening {
-                audio: Vec::new(),
-                skipped_samples: 0,
-                end: None,
-            };
-            return transcribe(&model, threads, opening, inbox, emit);
+            let models = load_models(&model, threads)?;
+            let mut session = open_session(&models, &model)?;
+            transcribe(&mut session, Opening::default(), None, inbox, emit, None)?;
+            Ok(())
         }
-        SpokenLanguage::Detect(detection) => detection,
+        SpokenLanguage::Detect(detection) => detect(&detection, threads, inbox, emit),
+    }
+}
+
+fn detect(
+    detection: &LanguageDetection,
+    threads: NonZeroUsize,
+    inbox: &Inbox,
+    emit: &impl Fn(TranscriptionEvent),
+) -> Result<(), TranscriptionError> {
+    let mut identifier = Identifier::load(detection)?;
+    let (mut candidate, mut certainty, mut end) = loop {
+        match inbox.next() {
+            Next::Audio(samples) => {
+                if let Some((candidate, certainty)) = identifier.hear(&samples)? {
+                    break (candidate, certainty, None);
+                }
+            }
+            Next::End(end) => match identifier.conclude()? {
+                Some(candidate) => break (candidate, Certainty::Settled, Some(end)),
+                None => return ending(end),
+            },
+            Next::Closed => return Ok(()),
+        }
     };
-    match identify(&detection, inbox)? {
-        Identified::Silence(end) => end.map_or(Ok(()), ending),
-        Identified::Candidate(candidate, opening) => {
-            emit(TranscriptionEvent::LanguageDetected {
-                language_code: candidate.language_code,
-            });
-            transcribe(&candidate.model, threads, opening, inbox, emit)
+    let mut models = load_models(&candidate.model, threads)?;
+    loop {
+        emit(TranscriptionEvent::LanguageDetected {
+            language_code: candidate.language_code.clone(),
+        });
+        let mut session = open_session(&models, &candidate.model)?;
+        let opening = identifier.opening();
+        let watch = match certainty {
+            Certainty::Leaning => Some(Watch {
+                identifier: &mut identifier,
+                guess: candidate,
+            }),
+            Certainty::Settled => None,
+        };
+        match transcribe(&mut session, opening, end, inbox, emit, watch)? {
+            Outcome::Ended => return Ok(()),
+            Outcome::Switched(better, better_certainty, better_end) => {
+                drop(session);
+                if better.model.recognizer != candidate.model.recognizer {
+                    models = load_models(&better.model, threads)?;
+                }
+                (candidate, certainty, end) = (better, better_certainty, better_end);
+            }
         }
     }
 }
 
-fn transcribe(
+fn open_session<'m>(
+    models: &'m Models,
     model: &SpeechModel,
-    threads: NonZeroUsize,
-    opening: Opening,
-    inbox: &Inbox,
-    emit: &impl Fn(TranscriptionEvent),
-) -> Result<(), TranscriptionError> {
-    let models = load_models(model, threads)?;
+) -> Result<Session<'m>, TranscriptionError> {
     let language = model.language.as_str();
     // tinyasr would otherwise recognize in every language of the model.
     if !models.langs().contains(&language) {
@@ -136,7 +187,17 @@ fn transcribe(
             language: language.to_string(),
         });
     }
-    let mut session = Session::new(&models, &[language], Options::default());
+    Ok(Session::new(models, &[language], Options::default()))
+}
+
+fn transcribe<'a>(
+    session: &mut Session,
+    opening: Opening,
+    end: Option<InputEnd>,
+    inbox: &Inbox,
+    emit: &impl Fn(TranscriptionEvent),
+    mut watch: Option<Watch<'_, 'a>>,
+) -> Result<Outcome<'a>, TranscriptionError> {
     let skipped_seconds = opening.skipped_samples as f32 / tinyasr::SAMPLE_RATE as f32;
     let emit_all = |events: Vec<Event>| {
         events
@@ -146,22 +207,40 @@ fn transcribe(
     };
     for samples in opening.audio.chunks(BATCH_SAMPLES) {
         if inbox.is_closed() {
-            return Ok(());
+            return Ok(Outcome::Ended);
         }
         emit_all(session.push(samples));
     }
-    if let Some(end) = opening.end {
+    if let Some(end) = end {
         emit_all(session.finish());
-        return ending(end);
+        return ending(end).map(|()| Outcome::Ended);
     }
     loop {
         match inbox.next() {
-            Next::Audio(samples) => emit_all(session.push(&samples)),
-            Next::End(end) => {
-                emit_all(session.finish());
-                return ending(end);
+            Next::Audio(samples) => {
+                if let Some(Watch { identifier, guess }) = &mut watch
+                    && let Some((candidate, certainty)) = identifier.hear(&samples)?
+                {
+                    if candidate != *guess {
+                        return Ok(Outcome::Switched(candidate, certainty, None));
+                    }
+                    if certainty == Certainty::Settled {
+                        watch = None;
+                    }
+                }
+                emit_all(session.push(&samples));
             }
-            Next::Closed => return Ok(()),
+            Next::End(end) => {
+                if let Some(Watch { identifier, guess }) = &watch
+                    && let Some(candidate) = identifier.conclude()?
+                    && candidate != *guess
+                {
+                    return Ok(Outcome::Switched(candidate, Certainty::Settled, Some(end)));
+                }
+                emit_all(session.finish());
+                return ending(end).map(|()| Outcome::Ended);
+            }
+            Next::Closed => return Ok(Outcome::Ended),
         }
     }
 }
