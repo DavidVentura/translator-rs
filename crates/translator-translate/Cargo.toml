@@ -12,6 +12,7 @@ path = "src/lib.rs"
 translator-core = { path = "../translator-core", features = ["script-from-unicode"] }
 slimt-sys = { git = "https://github.com/DavidVentura/slimt-sys" }
 cld2 = { git = "https://github.com/DavidVentura/rust-cld2" }
+encoding_rs = "0.8"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

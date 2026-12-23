@@ -213,6 +213,15 @@ impl Script {
         Script::from(ch.script())
     }
 
+    /// Whether `text` could be in a language whose catalog script is `self`.
+    /// Japanese is catalogued as Hiragana but can be written in kanji alone.
+    /// Text without letters fits every script.
+    pub fn may_write(self, text: &str) -> bool {
+        Script::dominant(text).is_none_or(|script| {
+            script == self || (script, self) == (Script::Han, Script::Hiragana)
+        })
+    }
+
     /// The script that best identifies the text, aligned with the buckets
     /// [`Script::from_iso15924`] produces so a detected script can be matched
     /// against the catalog's supported languages.
@@ -391,5 +400,16 @@ mod tests {
         assert_eq!(Script::from_iso15924(""), None);
         assert_eq!(WritingSystem::from_iso15924("Cans"), None);
         assert_eq!(WritingSystem::from_iso15924(""), None);
+    }
+
+    #[cfg(feature = "script-from-unicode")]
+    #[test]
+    fn may_write_accepts_only_text_in_its_script() {
+        assert!(Script::Latin.may_write("hola"));
+        assert!(!Script::Arabic.may_write("hola"));
+        assert!(!Script::Arabic.may_write("希望增加中文"));
+        assert!(Script::Hiragana.may_write("東京"));
+        assert!(!Script::Han.may_write("こんにちは"));
+        assert!(Script::Arabic.may_write("123!"));
     }
 }

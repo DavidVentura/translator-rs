@@ -3,6 +3,7 @@ pub mod document_translator;
 uniffi::setup_scaffolding!();
 
 pub mod bergamot;
+mod han_variant;
 pub mod language_detect;
 pub mod routing;
 pub mod sentence_split;

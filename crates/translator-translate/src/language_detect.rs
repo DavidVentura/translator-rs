@@ -2,6 +2,8 @@ use cld2::{Effort, Format, Hints, Reliable, detect_language_with_effort};
 use translator_core::api::{LanguageCode, ScriptedLanguage};
 use translator_core::script::Script;
 
+use crate::han_variant::{HanVariant, HanWriting, classify_han};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct DetectionResult {
@@ -71,6 +73,20 @@ pub fn detect_language_robust_code(
         .filter(|lang| lang.script == script)
         .map(|lang| &lang.code)
         .collect();
+    if script == Script::Han
+        && let HanWriting::Chinese(variant) = classify_han(text)
+    {
+        let detected = match variant {
+            Some(HanVariant::Simplified) => LanguageCode::from("zh"),
+            Some(HanVariant::Traditional) => LanguageCode::from("zh_hant"),
+            None => hint
+                .filter(|hint| candidates.contains(hint))
+                .cloned()
+                .unwrap_or_else(|| LanguageCode::from("zh")),
+        };
+        return candidates.contains(&&detected).then_some(detected);
+    }
+
     let scored_text: String = match candidates.as_slice() {
         [] => return None,
         [only] => return Some((*only).clone()),
@@ -223,6 +239,37 @@ mod tests {
             detect("火車站在哪裡", &available).as_deref(),
             Some("zh_hant")
         );
+    }
+
+    #[test]
+    fn short_chinese_is_detected_whatever_the_hint() {
+        let available = languages(&["en", "ja", "zh", "zh_hant"]);
+        for hint in [None, Some("ar"), Some("ja"), Some("zh"), Some("zh_hant")] {
+            let hint = hint.map(LanguageCode::from);
+            let detect = |text| detect_language_robust_code(text, hint.as_ref(), &available);
+            assert_eq!(
+                detect("希望增加中文等多语言支持"),
+                Some(LanguageCode::from("zh")),
+                "{hint:?}"
+            );
+            assert_eq!(
+                detect("火車站在哪裡"),
+                Some(LanguageCode::from("zh_hant")),
+                "{hint:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn chinese_common_to_both_variants_follows_the_hint() {
+        let available = languages(&["en", "zh", "zh_hant"]);
+        let detect = |hint: Option<&str>| {
+            let hint = hint.map(LanguageCode::from);
+            detect_language_robust_code("你好", hint.as_ref(), &available)
+        };
+        assert_eq!(detect(Some("zh_hant")), Some(LanguageCode::from("zh_hant")));
+        assert_eq!(detect(Some("ar")), Some(LanguageCode::from("zh")));
+        assert_eq!(detect(None), Some(LanguageCode::from("zh")));
     }
 
     #[test]

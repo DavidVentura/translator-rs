@@ -1813,7 +1813,7 @@ dependencies = [
 [[package]]
 name = "mnn-sys"
 version = "0.1.0"
-source = "git+https://github.com/DavidVentura/mnn-sys#c99b48f4129a082b5a63c85a7ccd75f9936ff9ad"
+source = "git+https://github.com/DavidVentura/mnn-sys#5d3e91767edaa1198776881cfc379556e7520a54"
 dependencies = [
  "bindgen 0.69.5",
  "cc",
@@ -3447,6 +3447,7 @@ name = "translator-translate"
 version = "0.1.0"
 dependencies = [
  "cld2",
+ "encoding_rs",
  "html5ever",
  "log",
  "markup5ever",
