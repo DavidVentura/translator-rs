@@ -5,6 +5,8 @@ uniffi::setup_scaffolding!();
 pub use translator_align::doc_align;
 #[cfg(feature = "doc-align")]
 pub use translator_align::doc_align_refine;
+#[cfg(feature = "asr")]
+pub use translator_asr as asr;
 pub use translator_core::api;
 pub use translator_core::catalog;
 pub use translator_core::coords;
@@ -121,7 +123,7 @@ pub use translator_tts::speech;
 
 pub use api::{DictionaryCode, LanguageCode, ScriptCode, TranslatorError, TranslatorErrorKind};
 pub use catalog::{
-    CatalogSnapshot, DeletePlan, DictionaryInfo, DownloadPlan, DownloadTask, FileRole,
+    AsrOverview, CatalogSnapshot, DeletePlan, DictionaryInfo, DownloadPlan, DownloadTask, FileRole,
     FsPackInstallChecker, InstallMarker, InstalledTtsPack, LanguageAvailabilityRow,
     LanguageCatalog, LanguageOverview, OcrEngine, OcrPack, PpocrScript, TaskInstall,
     TtsSpeakerEntry, TtsVoicePickerRegion, ZipArchive, available_ocr_engines_for_language,

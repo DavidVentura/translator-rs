@@ -228,6 +228,7 @@ fn language_info(
                 .into_iter()
                 .map(ToString::to_string)
                 .collect(),
+            asr: None,
         },
         tts: Some(LanguageTtsV2 {
             default_region: default_region.map(ToString::to_string),
@@ -992,6 +993,7 @@ fn computes_language_availability_from_pack_install_state() {
             ocr_files: true,
             dictionary_files: true,
             tts_files: true,
+            asr_files: false,
         })
     );
     assert_eq!(
@@ -1002,6 +1004,7 @@ fn computes_language_availability_from_pack_install_state() {
             ocr_files: true,
             dictionary_files: true,
             tts_files: true,
+            asr_files: false,
         })
     );
 }
@@ -1892,4 +1895,204 @@ fn voice_picker_counts_each_pack_speakers() {
     assert_eq!(es[0].voices[0].display_name, "Kokoro");
     let ja = crate::catalog::tts_voice_picker_regions(&snapshot, &LanguageCode::from("ja"));
     assert_eq!(ja[0].voices[0].speaker_count, 1);
+}
+
+const EN_RU_UK_PACK: &str = "asr-tinyasr-en-ru-uk";
+const EN_RU_UK_MODEL: &str = "bin/asr/tinyasr/en-ru-uk.tzf";
+const ZH_MODEL: &str = "bin/asr/tinyasr/zh.tzf";
+const SILERO_VAD: &str = "bin/asr/silero_vad.onnx";
+const TINYLID: &str = "bin/asr/tinylid.bin";
+
+fn asr_catalog_json(languages: &[(&str, &str)], extra_packs: &str) -> String {
+    let languages = languages
+        .iter()
+        .map(|(code, asr_pack)| {
+            format!(
+                r#""{code}":{{"meta":{{"code":"{code}","name":"{code}","shortName":"{code}","script":"Latn"}},
+                    "assets":{{"asr":"{asr_pack}"}}}}"#
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        r#"{{
+          "formatVersion":6,"generatedAt":1,"dictionaryVersion":1,
+          "sources":{{"languageIndexVersion":1,"languageIndexUpdatedAt":1,
+                      "dictionaryIndexVersion":1,"dictionaryIndexUpdatedAt":1}},
+          "languages":{{{languages}}},
+          "packs":{{
+            "{EN_RU_UK_PACK}":{{"feature":"asr","engine":"tinyasr",
+              "languages":{{"en":"en","ru":"ru","uk":"uk"}},
+              "files":[{{"name":"en-ru-uk.tzf","sizeBytes":30,"installPath":"{EN_RU_UK_MODEL}",
+                         "url":"https://example.invalid/en-ru-uk.tzf.gz","role":"model","priority":0}}],
+              "dependsOn":["support-asr-silero-vad","support-asr-tinylid"]}},
+            "asr-tinyasr-zh":{{"feature":"asr","engine":"tinyasr",
+              "languages":{{"zh":"zh-Hans"}},
+              "files":[{{"name":"zh.tzf","sizeBytes":40,"installPath":"{ZH_MODEL}",
+                         "url":"https://example.invalid/zh.tzf.gz","role":"model","priority":0}}],
+              "dependsOn":["support-asr-silero-vad","support-asr-tinylid"]}},
+            "support-asr-silero-vad":{{"feature":"support","kind":"asr-vad",
+              "files":[{{"name":"silero_vad.onnx","sizeBytes":2,"installPath":"{SILERO_VAD}",
+                         "url":"https://example.invalid/silero_vad.onnx.gz","role":"vad","priority":0}}],
+              "dependsOn":[]}},
+            "support-asr-tinylid":{{"feature":"support","kind":"asr-lid",
+              "files":[{{"name":"tinylid.bin","sizeBytes":4,"installPath":"{TINYLID}",
+                         "url":"https://example.invalid/tinylid.bin.gz","role":"languageIdentifier","priority":0}}],
+              "dependsOn":[]}}{extra_packs}
+          }}
+        }}"#
+    )
+}
+
+fn asr_snapshot(files: &[&str]) -> crate::catalog::CatalogSnapshot {
+    let json = asr_catalog_json(
+        &[
+            ("en", EN_RU_UK_PACK),
+            ("ru", EN_RU_UK_PACK),
+            ("zh", "asr-tinyasr-zh"),
+        ],
+        "",
+    );
+    let catalog = crate::catalog::parse_and_validate_catalog(&json).expect("asr catalog parses");
+    build_catalog_snapshot(
+        catalog,
+        "/base".to_string(),
+        &FakeInstallChecker::with_files(files),
+    )
+}
+
+fn delete_asr_paths(files: &[&str], language: &str) -> Vec<String> {
+    let plan = crate::catalog::plan_delete_asr(&asr_snapshot(files), &LanguageCode::from(language));
+    assert!(plan.directory_paths.is_empty());
+    let mut paths = plan.file_paths;
+    paths.sort();
+    paths
+}
+
+#[test]
+fn asr_download_brings_the_model_and_its_dependencies_uncompressed() {
+    let snapshot = asr_snapshot(&[]);
+
+    let plan = crate::catalog::plan_asr_download(&snapshot, &LanguageCode::from("ru"))
+        .expect("ru has speech recognition");
+
+    assert_eq!(task_paths(&plan), [SILERO_VAD, EN_RU_UK_MODEL, TINYLID]);
+    assert!(
+        plan.tasks
+            .iter()
+            .all(|task| task.install == TaskInstall::Gunzip)
+    );
+    assert_eq!(plan.total_size, 36);
+}
+
+#[test]
+fn asr_download_reuses_the_dependencies_another_pack_brought() {
+    let snapshot = asr_snapshot(&[EN_RU_UK_MODEL, SILERO_VAD, TINYLID]);
+
+    let plan = crate::catalog::plan_asr_download(&snapshot, &LanguageCode::from("zh"))
+        .expect("zh has speech recognition");
+
+    assert_eq!(task_paths(&plan), [ZH_MODEL]);
+}
+
+#[test]
+fn shared_asr_pack_is_available_to_every_language_it_serves() {
+    let snapshot = asr_snapshot(&[EN_RU_UK_MODEL, SILERO_VAD, TINYLID]);
+
+    assert!(snapshot.availability_by_code["en"].asr_files);
+    assert!(snapshot.availability_by_code["ru"].asr_files);
+    assert!(!snapshot.availability_by_code["zh"].asr_files);
+    let overview = crate::catalog::build_language_overview(&snapshot);
+    let asr = |code: &str| {
+        overview
+            .iter()
+            .find(|row| row.language.code == code)
+            .and_then(|row| row.asr.clone())
+            .expect("language has speech recognition")
+    };
+    assert!(asr("ru").installed);
+    assert_eq!(asr("ru").download_size_bytes, 0);
+    assert_eq!(
+        asr("ru").languages,
+        [LanguageCode::from("en"), LanguageCode::from("ru")]
+    );
+    assert!(!asr("zh").installed);
+    assert_eq!(asr("zh").size_bytes, 46);
+    assert_eq!(asr("zh").download_size_bytes, 40);
+}
+
+#[test]
+fn resolves_asr_files_by_role_with_the_models_language_code() {
+    let installed = asr_snapshot(&[ZH_MODEL, SILERO_VAD, TINYLID]);
+    let files = crate::catalog::resolve_asr_files(&installed, &LanguageCode::from("zh"))
+        .expect("zh is installed");
+    assert_eq!(files.model_install_path, ZH_MODEL);
+    assert_eq!(files.vad_install_path, SILERO_VAD);
+    assert_eq!(files.language_identifier_install_path, TINYLID);
+    assert_eq!(files.model_language.as_str(), "zh-Hans");
+
+    let without_vad = asr_snapshot(&[ZH_MODEL, TINYLID]);
+    assert_eq!(
+        crate::catalog::resolve_asr_files(&without_vad, &LanguageCode::from("zh")),
+        None
+    );
+}
+
+#[test]
+fn repair_restores_missing_asr_dependencies() {
+    let plan = plan_repair(&asr_snapshot(&[EN_RU_UK_MODEL]));
+    assert_eq!(task_paths(&plan), [SILERO_VAD, TINYLID]);
+}
+
+#[test]
+fn deleting_the_last_asr_pack_deletes_what_it_depends_on() {
+    assert_eq!(
+        delete_asr_paths(&[EN_RU_UK_MODEL, SILERO_VAD, TINYLID], "en"),
+        [SILERO_VAD, EN_RU_UK_MODEL, TINYLID]
+    );
+}
+
+#[test]
+fn deleting_an_asr_pack_keeps_what_another_installed_pack_depends_on() {
+    let files = [EN_RU_UK_MODEL, ZH_MODEL, SILERO_VAD, TINYLID];
+    assert_eq!(delete_asr_paths(&files, "ru"), [EN_RU_UK_MODEL]);
+    assert_eq!(delete_asr_paths(&files, "zh"), [ZH_MODEL]);
+}
+
+#[test]
+fn deleting_a_language_keeps_its_asr() {
+    let snapshot = asr_snapshot(&[EN_RU_UK_MODEL, SILERO_VAD, TINYLID]);
+    let plan = crate::catalog::plan_delete_language(&snapshot, &LanguageCode::from("ru"));
+    assert!(plan.file_paths.is_empty());
+}
+
+#[test]
+fn rejects_asr_references_the_catalog_does_not_back() {
+    for (language, pack, expected) in [
+        ("en", "asr-gone", "missing asr pack"),
+        ("en", "support-asr-silero-vad", "not an asr pack"),
+        ("fr", EN_RU_UK_PACK, "does not map language fr"),
+    ] {
+        let error =
+            crate::catalog::parse_and_validate_catalog(&asr_catalog_json(&[(language, pack)], ""))
+                .expect_err("invalid asr reference");
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn language_on_an_unknown_asr_engine_has_no_asr() {
+    let json = asr_catalog_json(
+        &[("en", "asr-future"), ("ru", EN_RU_UK_PACK)],
+        r#","asr-future":{"feature":"asr","engine":"future","languages":{"en":"en"},"files":[]}"#,
+    );
+    let catalog = crate::catalog::parse_and_validate_catalog(&json).expect("catalog parses");
+    assert_eq!(
+        catalog.asr_pack_id_for_language(&LanguageCode::from("en")),
+        None
+    );
+    assert_eq!(
+        catalog.asr_pack_id_for_language(&LanguageCode::from("ru")),
+        Some(EN_RU_UK_PACK)
+    );
 }

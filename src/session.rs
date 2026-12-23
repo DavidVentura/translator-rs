@@ -8,10 +8,11 @@ use crate::catalog::{
     CatalogSnapshot, DeletePlan, DownloadPlan, DownloadTask, FsPackInstallChecker,
     LanguageAvailabilityRow, LanguageOverview, MigrationJob, PackInstallChecker,
     build_catalog_snapshot, build_language_overview, download_task_installed,
-    language_rows_in_snapshot, parse_and_validate_catalog, plan_delete_dictionary,
-    plan_delete_language, plan_delete_superseded_tts, plan_delete_support_by_kind, plan_delete_tts,
-    plan_delete_tts_pack, plan_dictionary_download, plan_language_install, plan_migrations,
-    plan_support_download_by_kind, plan_tts_download, select_best_catalog,
+    language_rows_in_snapshot, parse_and_validate_catalog, plan_asr_download, plan_delete_asr,
+    plan_delete_dictionary, plan_delete_language, plan_delete_superseded_tts,
+    plan_delete_support_by_kind, plan_delete_tts, plan_delete_tts_pack, plan_dictionary_download,
+    plan_language_install, plan_migrations, plan_support_download_by_kind, plan_tts_download,
+    select_best_catalog,
 };
 use crate::cpu::{CpuTopology, InferenceThreads};
 use crate::install::{InstallError, Installation};
@@ -40,6 +41,14 @@ use translator_align::engine::DocAlignEngine;
 #[cfg(feature = "ppocr")]
 use translator_ocr::engine::OcrEngine;
 
+#[cfg(feature = "asr")]
+use crate::catalog::{AsrEngine, ResolvedAsrFiles, resolve_asr_files};
+#[cfg(feature = "asr")]
+use translator_asr::{
+    LanguageDetection, LiveTranscription, SpeechCandidate, SpeechModel, SpokenLanguage,
+    TranscriptionListener,
+};
+
 #[cfg(feature = "tts")]
 use crate::api::VoiceName;
 #[cfg(feature = "tts")]
@@ -55,6 +64,7 @@ pub enum Feature {
     Core,
     Dictionary,
     Tts,
+    Asr,
 }
 
 pub struct TranslatorSession {
@@ -604,6 +614,7 @@ impl TranslatorSession {
             Feature::Core => Some(plan_language_install(&snap, &code)),
             Feature::Dictionary => plan_dictionary_download(&snap, &code),
             Feature::Tts => plan_tts_download(&snap, &code, selected_tts_pack_id),
+            Feature::Asr => plan_asr_download(&snap, &code),
         }
     }
 
@@ -663,6 +674,7 @@ impl TranslatorSession {
                 self.clear_speech_cache();
                 plan_delete_tts(&snap, &code)
             }
+            Feature::Asr => plan_delete_asr(&snap, &code),
         }
     }
 
@@ -754,6 +766,11 @@ impl TranslatorSession {
         match feature {
             Feature::Core => snap.catalog.translation_size_bytes_for_language(&code),
             Feature::Tts => snap.catalog.tts_size_bytes_for_language(&code),
+            Feature::Asr => snap
+                .catalog
+                .asr_pack_id_for_language(&code)
+                .map(|pack_id| snap.catalog.pack_size_bytes(pack_id))
+                .unwrap_or(0),
             Feature::Dictionary => snap
                 .catalog
                 .language_by_code(&code)
@@ -855,6 +872,92 @@ impl TranslatorSession {
                 is_phonemes,
                 pack_id,
             )
+    }
+
+    #[cfg(feature = "asr")]
+    fn installed_asr_files(
+        &self,
+        language_code: &LanguageCode,
+    ) -> Result<ResolvedAsrFiles, TranslatorError> {
+        resolve_asr_files(&self.snapshot(), language_code).ok_or_else(|| {
+            TranslatorError::missing_asset(format!(
+                "no speech recognition installed for {}",
+                language_code.as_str()
+            ))
+        })
+    }
+
+    #[cfg(feature = "asr")]
+    fn speech_model(&self, files: ResolvedAsrFiles) -> SpeechModel {
+        let snap = self.snapshot();
+        let base = std::path::Path::new(&snap.base_dir);
+        match files.engine {
+            AsrEngine::TinyAsr => SpeechModel {
+                recognizer: base.join(files.model_install_path),
+                vad: base.join(files.vad_install_path),
+                language: files.model_language,
+            },
+        }
+    }
+
+    #[cfg(feature = "asr")]
+    fn transcribe_live(
+        &self,
+        spoken: SpokenLanguage,
+        listener: Arc<dyn TranscriptionListener>,
+    ) -> LiveTranscription {
+        let threads = *self
+            .inference_threads
+            .lock()
+            .expect("inference threads lock poisoned");
+        LiveTranscription::start(spoken, threads, listener)
+    }
+
+    #[cfg(feature = "asr")]
+    pub fn start_transcription(
+        &self,
+        language_code: &str,
+        listener: Arc<dyn TranscriptionListener>,
+    ) -> Result<LiveTranscription, TranslatorError> {
+        let files = self.installed_asr_files(&LanguageCode::from(language_code))?;
+        let model = self.speech_model(files);
+        Ok(self.transcribe_live(SpokenLanguage::Known(model), listener))
+    }
+
+    /// Listens for which of `first` and `others` is spoken; the listener hears it before any words.
+    /// `first` wins over other candidates that share its spoken language.
+    #[cfg(feature = "asr")]
+    pub fn start_transcription_detecting(
+        &self,
+        first: &str,
+        others: &[String],
+        listener: Arc<dyn TranscriptionListener>,
+    ) -> Result<LiveTranscription, TranslatorError> {
+        let first_files = self.installed_asr_files(&LanguageCode::from(first))?;
+        let snap = self.snapshot();
+        let base = std::path::Path::new(&snap.base_dir);
+        let identifier = base.join(&first_files.language_identifier_install_path);
+        let vad = base.join(&first_files.vad_install_path);
+        let others = others
+            .iter()
+            .map(|code| {
+                let files = self.installed_asr_files(&LanguageCode::from(code.as_str()))?;
+                Ok((code.clone(), files))
+            })
+            .collect::<Result<Vec<_>, TranslatorError>>()?;
+        let candidates = std::iter::once((first.to_string(), first_files))
+            .chain(others)
+            .map(|(language_code, files)| SpeechCandidate {
+                language_code,
+                model: self.speech_model(files),
+            })
+            .collect();
+        let detection = LanguageDetection {
+            identifier,
+            vad,
+            candidates,
+        };
+        Ok(self.transcribe_live(SpokenLanguage::Detect(detection), listener))
     }
 
     pub fn transliterate(&self, text: &str, language_code: &str) -> Option<String> {

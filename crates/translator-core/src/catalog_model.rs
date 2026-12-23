@@ -31,6 +31,13 @@ pub(crate) struct LanguageResources {
     pub ocr_packs: Vec<(String, String)>,
     pub dictionary_pack_id: Option<String>,
     pub support_root_packs: Vec<String>,
+    pub asr: Option<LanguageAsr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LanguageAsr {
+    pub pack_id: String,
+    pub model_language: AsrModelLanguage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +68,8 @@ pub enum FileRole {
     SrcVocab,
     TgtVocab,
     Vocab,
+    Vad,
+    LanguageIdentifier,
     Other(String),
 }
 
@@ -78,6 +87,8 @@ impl FileRole {
             "srcVocab" => Self::SrcVocab,
             "tgtVocab" => Self::TgtVocab,
             "vocab" => Self::Vocab,
+            "vad" => Self::Vad,
+            "languageIdentifier" => Self::LanguageIdentifier,
             other => Self::Other(other.to_string()),
         }
     }
@@ -95,6 +106,8 @@ impl FileRole {
             Self::SrcVocab => "srcVocab",
             Self::TgtVocab => "tgtVocab",
             Self::Vocab => "vocab",
+            Self::Vad => "vad",
+            Self::LanguageIdentifier => "languageIdentifier",
             Self::Other(value) => value,
         }
     }
@@ -163,6 +176,7 @@ pub enum PackKind {
     Tts(TtsPack),
     Dictionary(DictionaryPack),
     Support(SupportPack),
+    Asr(AsrPack),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -297,6 +311,48 @@ pub struct TtsPack {
     pub speakers: Vec<String>,
     pub default_speaker_id: Option<i32>,
     pub sample_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsrPack {
+    pub engine: AsrEngine,
+    pub languages: HashMap<LanguageCode, AsrModelLanguage>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AsrEngine {
+    TinyAsr,
+}
+
+impl AsrEngine {
+    pub fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "tinyasr" => Some(Self::TinyAsr),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AsrModelLanguage(String);
+
+impl AsrModelLanguage {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAsrFiles {
+    pub engine: AsrEngine,
+    pub model_install_path: String,
+    pub vad_install_path: String,
+    pub language_identifier_install_path: String,
+    pub model_language: AsrModelLanguage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -496,6 +552,7 @@ pub struct LangAvailability {
     pub ocr_files: bool,
     pub dictionary_files: bool,
     pub tts_files: bool,
+    pub asr_files: bool,
 }
 
 impl LangAvailability {
@@ -689,6 +746,34 @@ impl LanguageCatalog {
         !self
             .root_pack_ids_for_feature(language_code, LanguageFeature::Tts)
             .is_empty()
+    }
+
+    pub fn asr_pack_id_for_language(&self, language_code: &LanguageCode) -> Option<&str> {
+        self.language_asr(language_code)
+            .map(|asr| asr.pack_id.as_str())
+    }
+
+    pub(crate) fn language_asr(&self, language_code: &LanguageCode) -> Option<&LanguageAsr> {
+        self.language_info(language_code.as_str())?
+            .resources
+            .asr
+            .as_ref()
+    }
+
+    pub fn languages_using_asr_pack(&self, pack_id: &str) -> Vec<LanguageCode> {
+        let mut codes = self
+            .languages
+            .iter()
+            .filter(|(_, info)| {
+                info.resources
+                    .asr
+                    .as_ref()
+                    .is_some_and(|asr| asr.pack_id == pack_id)
+            })
+            .map(|(code, _)| LanguageCode::from(code.as_str()))
+            .collect::<Vec<_>>();
+        codes.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        codes
     }
 
     pub fn translation_size_bytes_for_language(&self, language_code: &LanguageCode) -> u64 {

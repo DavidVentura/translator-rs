@@ -7,8 +7,8 @@ use crate::tts::voice_display_name;
 use super::model::{
     AssetFileV2, DeletePlan, DownloadPlan, DownloadTask, FileRequirement, FileRole, InstallMarker,
     InstalledTtsPack, LangAvailability, LanguageCatalog, LanguageFeature, MigrationAction,
-    MigrationJob, OcrPack, PackKind, PackRecord, ResolvedTtsVoiceFiles, TaskInstall, TtsPack,
-    TtsSpeakerEntry, TtsVoicePackInfo, TtsVoicePickerRegion,
+    MigrationJob, OcrPack, PackKind, PackRecord, ResolvedAsrFiles, ResolvedTtsVoiceFiles,
+    TaskInstall, TtsPack, TtsSpeakerEntry, TtsVoicePackInfo, TtsVoicePickerRegion,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,6 +169,17 @@ pub struct LanguageOverview {
     pub dictionary_installed: bool,
     pub tts_size_bytes: u64,
     pub tts_voice_regions: Vec<TtsVoiceRegionOverview>,
+    pub asr: Option<AsrOverview>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct AsrOverview {
+    pub pack_id: String,
+    pub size_bytes: u64,
+    pub download_size_bytes: u64,
+    pub installed: bool,
+    pub languages: Vec<LanguageCode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -399,9 +410,21 @@ pub fn build_language_overview(snapshot: &CatalogSnapshot) -> Vec<LanguageOvervi
                 dictionary_installed,
                 tts_size_bytes,
                 tts_voice_regions,
+                asr: asr_overview(snapshot, &language_code),
             }
         })
         .collect()
+}
+
+fn asr_overview(snapshot: &CatalogSnapshot, language_code: &LanguageCode) -> Option<AsrOverview> {
+    let pack_id = snapshot.catalog.asr_pack_id_for_language(language_code)?;
+    Some(AsrOverview {
+        pack_id: pack_id.to_string(),
+        size_bytes: snapshot.catalog.pack_size_bytes(pack_id),
+        download_size_bytes: plan_asr_download(snapshot, language_code)?.total_size,
+        installed: pack_installed_in_snapshot(snapshot, pack_id),
+        languages: snapshot.catalog.languages_using_asr_pack(pack_id),
+    })
 }
 
 fn pack_installed_in_snapshot(snapshot: &CatalogSnapshot, pack_id: &str) -> bool {
@@ -822,6 +845,11 @@ where
             .iter()
             .any(|(_, pack_id)| resolver.is_installed(pack_id));
         let dictionary_pack_id = catalog.dictionary_pack_id_for_language(code);
+        let asr_files = info
+            .resources
+            .asr
+            .as_ref()
+            .is_some_and(|asr| resolver.is_installed(&asr.pack_id));
         let availability = if language.is_english() {
             LangAvailability {
                 has_from_english: true,
@@ -836,6 +864,7 @@ where
                     resolver,
                 )
                 .is_some(),
+                asr_files,
             }
         } else {
             let from_pack_id = catalog.translation_pack_id("en", code);
@@ -857,6 +886,7 @@ where
                     resolver,
                 )
                 .is_some(),
+                asr_files,
             }
         };
         rows.insert(language, availability);
@@ -932,7 +962,7 @@ fn download_task_for(pack: &PackRecord, file: &AssetFileV2) -> DownloadTask {
         Some(archive) => TaskInstall::Zip {
             archive: archive.clone(),
         },
-        None if gzipped && matches!(&pack.kind, PackKind::Translation(_)) => TaskInstall::Gunzip,
+        None if gzipped => TaskInstall::Gunzip,
         None => TaskInstall::Raw,
     };
     DownloadTask {
@@ -1059,6 +1089,50 @@ pub fn plan_dictionary_download(
         snapshot,
         install_files_in_snapshot(snapshot, [pack_id.as_str()]),
     ))
+}
+
+pub fn plan_asr_download(
+    snapshot: &CatalogSnapshot,
+    language_code: &LanguageCode,
+) -> Option<DownloadPlan> {
+    let pack_id = snapshot.catalog.asr_pack_id_for_language(language_code)?;
+    Some(download_plan(
+        snapshot,
+        install_files_in_snapshot(snapshot, [pack_id]),
+    ))
+}
+
+pub fn resolve_asr_files(
+    snapshot: &CatalogSnapshot,
+    language_code: &LanguageCode,
+) -> Option<ResolvedAsrFiles> {
+    let asr = snapshot.catalog.language_asr(language_code)?;
+    if !pack_installed_in_snapshot(snapshot, &asr.pack_id) {
+        return None;
+    }
+    let PackKind::Asr(pack) = &snapshot.catalog.pack(&asr.pack_id)?.kind else {
+        return None;
+    };
+    let active_files = snapshot
+        .catalog
+        .dependency_closure([asr.pack_id.as_str()])
+        .into_iter()
+        .filter_map(|pack_id| snapshot.pack_statuses.get(&pack_id))
+        .flat_map(|status| &status.active_files)
+        .collect::<Vec<_>>();
+    let install_path = |role: FileRole| {
+        active_files
+            .iter()
+            .find(|file| file.role == role)
+            .map(|file| file.install_path.clone())
+    };
+    Some(ResolvedAsrFiles {
+        engine: pack.engine,
+        model_install_path: install_path(FileRole::Model)?,
+        vad_install_path: install_path(FileRole::Vad)?,
+        language_identifier_install_path: install_path(FileRole::LanguageIdentifier)?,
+        model_language: asr.model_language.clone(),
+    })
 }
 
 pub fn installed_tts_voices_for_language(
@@ -1295,6 +1369,24 @@ pub fn plan_delete_dictionary(
         .collect::<HashSet<_>>();
     let delete_pack_ids =
         delete_pack_ids(&snapshot.catalog, [target_pack.as_str()], keep_root_packs);
+    delete_plan_for_pack_ids(snapshot, delete_pack_ids.iter().map(String::as_str))
+}
+
+// The pack goes even while other languages share it: keeping it for them would
+// leave no way to delete it.
+pub fn plan_delete_asr(snapshot: &CatalogSnapshot, language_code: &LanguageCode) -> DeletePlan {
+    let Some(target_pack) = snapshot.catalog.asr_pack_id_for_language(language_code) else {
+        return DeletePlan::default();
+    };
+    let keep_root_packs = snapshot
+        .catalog
+        .packs
+        .values()
+        .filter(|pack| matches!(&pack.kind, PackKind::Asr(_)))
+        .filter(|pack| pack.id != target_pack && pack_installed_in_snapshot(snapshot, &pack.id))
+        .map(|pack| pack.id.clone())
+        .collect::<HashSet<_>>();
+    let delete_pack_ids = delete_pack_ids(&snapshot.catalog, [target_pack], keep_root_packs);
     delete_plan_for_pack_ids(snapshot, delete_pack_ids.iter().map(String::as_str))
 }
 

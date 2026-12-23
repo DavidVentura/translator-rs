@@ -1,0 +1,17 @@
+[package]
+name = "translator-asr"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[lib]
+name = "translator_asr"
+path = "src/lib.rs"
+
+[dependencies]
+translator-core = { path = "../translator-core" }
+tinyasr = "0.1.0"
+uniffi = { version = "0.31", optional = true, default-features = false }
+
+[features]
+uniffi = ["dep:uniffi", "translator-core/uniffi"]

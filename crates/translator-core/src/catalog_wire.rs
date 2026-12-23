@@ -1,15 +1,17 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
 
+use crate::api::LanguageCode;
 use crate::language::Language;
 use crate::tts::TtsEngine;
 
 use super::model::{
-    AssetFileV2, AssetPackMetadataV2, CatalogSourcesV2, DictionaryPack, FileRequirement, FileRole,
-    InstallMarker, LanguageCatalog, LanguageFeature, LanguageInfo, LanguageResources,
-    LanguageTtsRegionV2, LanguageTtsV2, MigrationEntry, OcrPack, PackKind, PackRecord, PpocrScript,
-    SupportPack, TranslationPack, TtsPack, ZipArchive, tts_pack_ids_from_config,
+    AsrEngine, AsrModelLanguage, AsrPack, AssetFileV2, AssetPackMetadataV2, CatalogSourcesV2,
+    DictionaryPack, FileRequirement, FileRole, InstallMarker, LanguageAsr, LanguageCatalog,
+    LanguageFeature, LanguageInfo, LanguageResources, LanguageTtsRegionV2, LanguageTtsV2,
+    MigrationEntry, OcrPack, PackKind, PackRecord, PpocrScript, SupportPack, TranslationPack,
+    TtsPack, ZipArchive, tts_pack_ids_from_config,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -40,6 +42,7 @@ struct LanguageAssetsWire {
     dictionary: Option<String>,
     #[serde(default)]
     support: Vec<String>,
+    asr: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
@@ -170,6 +173,13 @@ enum AssetPackWire {
         aliases: Vec<String>,
         kind: Option<String>,
         metadata: Option<AssetPackMetadataWire>,
+        #[serde(flatten)]
+        common: PackCommonWire,
+    },
+    #[serde(rename = "asr")]
+    Asr {
+        engine: String,
+        languages: HashMap<String, String>,
         #[serde(flatten)]
         common: PackCommonWire,
     },
@@ -469,6 +479,24 @@ impl AssetPackWire {
                     metadata: metadata.map(Into::into),
                 }),
             },
+            AssetPackWire::Asr {
+                engine,
+                languages,
+                common,
+            } => PackRecord {
+                id,
+                files: parse_files(common.files)?,
+                depends_on: common.depends_on,
+                kind: PackKind::Asr(AsrPack {
+                    engine: AsrEngine::from_wire(&engine)?,
+                    languages: languages
+                        .into_iter()
+                        .map(|(code, model_code)| {
+                            (LanguageCode::from(code), AsrModelLanguage::new(model_code))
+                        })
+                        .collect(),
+                }),
+            },
             AssetPackWire::Unknown => return None,
         })
     }
@@ -501,10 +529,52 @@ fn compile_tts_config(value: Option<LanguageTtsWire>) -> Option<LanguageTtsV2> {
     })
 }
 
+fn resolve_language_asr(
+    language_code: &str,
+    pack_id: String,
+    packs: &HashMap<String, PackRecord>,
+    unsupported_asr_pack_ids: &HashSet<String>,
+) -> Result<Option<LanguageAsr>, String> {
+    // A newer catalog can move a language to a speech engine this build
+    // predates; that must not sink the whole catalog.
+    if unsupported_asr_pack_ids.contains(&pack_id) {
+        log::warn!("language {language_code} needs unsupported asr pack {pack_id}");
+        return Ok(None);
+    }
+    let pack = packs
+        .get(&pack_id)
+        .ok_or_else(|| format!("language {language_code} references missing asr pack {pack_id}"))?;
+    let PackKind::Asr(asr) = &pack.kind else {
+        return Err(format!(
+            "language {language_code} references {pack_id} for asr, which is not an asr pack"
+        ));
+    };
+    let model_language = asr
+        .languages
+        .get(&LanguageCode::from(language_code))
+        .cloned()
+        .ok_or_else(|| {
+            format!("asr pack {pack_id} does not map language {language_code} that references it")
+        })?;
+    Ok(Some(LanguageAsr {
+        pack_id,
+        model_language,
+    }))
+}
+
 fn compile_language_info(
     entry: LanguageEntryWire,
     packs: &HashMap<String, PackRecord>,
-) -> Option<LanguageInfo> {
+    unsupported_asr_pack_ids: &HashSet<String>,
+) -> Result<LanguageInfo, String> {
+    let asr = entry
+        .assets
+        .asr
+        .map(|pack_id| {
+            resolve_language_asr(&entry.meta.code, pack_id, packs, unsupported_asr_pack_ids)
+        })
+        .transpose()?
+        .flatten();
     let mut ocr_packs = entry.assets.ocr.into_iter().collect::<Vec<_>>();
     ocr_packs.sort_by(|left, right| left.0.cmp(&right.0));
 
@@ -513,6 +583,7 @@ fn compile_language_info(
         ocr_packs,
         dictionary_pack_id: entry.assets.dictionary.filter(|value| !value.is_empty()),
         support_root_packs: entry.assets.support,
+        asr,
     };
 
     let dictionary_code = resources
@@ -538,7 +609,7 @@ fn compile_language_info(
             crate::script::WritingSystem::Single(crate::script::Script::Other)
         });
 
-    Some(LanguageInfo {
+    Ok(LanguageInfo {
         language: Language {
             code: code.clone(),
             display_name: entry.meta.name,
@@ -555,17 +626,25 @@ fn compile_language_info(
 pub fn parse_language_catalog(json: &str) -> Result<LanguageCatalog, String> {
     let wire =
         serde_json::from_str::<LanguageCatalogWire>(json).map_err(|error| error.to_string())?;
+    let asr_pack_ids = wire
+        .packs
+        .iter()
+        .filter(|(_, pack)| matches!(pack, AssetPackWire::Asr { .. }))
+        .map(|(id, _)| id.clone())
+        .collect::<HashSet<_>>();
     let packs = wire
         .packs
         .into_iter()
         .filter_map(|(id, pack)| pack.into_record(id.clone()).map(|record| (id, record)))
         .collect::<HashMap<_, _>>();
+    let unsupported_asr_pack_ids = asr_pack_ids
+        .into_iter()
+        .filter(|id| !packs.contains_key(id))
+        .collect::<HashSet<_>>();
 
     let mut languages = HashMap::new();
     for (code, entry) in wire.languages {
-        let Some(info) = compile_language_info(entry, &packs) else {
-            return Err(format!("Failed to compile language {code}"));
-        };
+        let info = compile_language_info(entry, &packs, &unsupported_asr_pack_ids)?;
         languages.insert(code, info);
     }
 

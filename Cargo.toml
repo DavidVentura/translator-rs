@@ -74,10 +74,11 @@ required-features = ["planar-tracker"]
 [features]
 default = []
 translate-cli = ["dep:toml"]
-uniffi = ["dep:uniffi", "translator-core/uniffi", "translator-translate/uniffi", "translator-align?/uniffi", "translator-render?/uniffi"]
+uniffi = ["dep:uniffi", "translator-core/uniffi", "translator-translate/uniffi", "translator-align?/uniffi", "translator-render?/uniffi", "translator-asr?/uniffi"]
 dictionary = ["dep:translator-dictionary"]
 mucab = ["dep:translator-mucab", "translator-transliterate?/mucab"]
 tts = ["dep:translator-tts", "dep:piper-rs"]
+asr = ["dep:translator-asr"]
 transliterate = ["dep:translator-transliterate", "translator-tts?/transliterate"]
 pdf = [
     "dep:mupdf",
@@ -136,6 +137,7 @@ translator-dictionary = { path = "crates/translator-dictionary", optional = true
 translator-mucab = { path = "crates/translator-mucab", optional = true }
 translator-transliterate = { path = "crates/translator-transliterate", optional = true }
 translator-tts = { path = "crates/translator-tts", optional = true }
+translator-asr = { path = "crates/translator-asr", optional = true }
 piper-rs = { git = "https://github.com/DavidVentura/piper-rs", optional = true, features = ["japanese", "fst-normalization", "mnn"] }
 lopdf = { version = "0.40", optional = true, default-features = false }
 ttf-parser = { version = "0.25", optional = true, default-features = false, features = ["std", "opentype-layout", "variable-fonts"] }
@@ -159,6 +161,7 @@ rand = { version = "0.8", optional = true }
 
 
 [dev-dependencies]
+flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 ab_glyph = "0.2"
 env_logger = "0.11"
@@ -181,6 +184,11 @@ required-features = ["html"]
 name = "session_smoke"
 path = "tests/session_smoke.rs"
 required-features = ["tts"]
+
+[[test]]
+name = "asr_smoke"
+path = "tests/asr_smoke.rs"
+required-features = ["asr"]
 
 [[test]]
 name = "http_smoke"
