@@ -1,11 +1,13 @@
 #[cfg(feature = "uniffi")]
 uniffi::setup_scaffolding!();
 
+mod endpoint;
 mod event;
 mod identify;
 mod inbox;
 mod live;
 
+pub use endpoint::{Endpointer, Utterance};
 pub use event::{
     PushError, TranscribedWord, TranscriptionError, TranscriptionEvent, TranscriptionListener,
     WordSpacing, transcript_text,

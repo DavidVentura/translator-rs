@@ -183,6 +183,7 @@ pub enum TranslatorErrorKind {
     Translation,
     Ocr,
     Tts,
+    Asr,
     Dictionary,
     Transliterate,
     InvalidInput,
@@ -217,6 +218,10 @@ impl TranslatorError {
 
     pub fn tts(message: impl Into<String>) -> Self {
         Self::new(TranslatorErrorKind::Tts, message)
+    }
+
+    pub fn asr(message: impl Into<String>) -> Self {
+        Self::new(TranslatorErrorKind::Asr, message)
     }
 
     pub fn dictionary(message: impl Into<String>) -> Self {

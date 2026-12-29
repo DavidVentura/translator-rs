@@ -45,7 +45,7 @@ use translator_ocr::engine::OcrEngine;
 use crate::catalog::{AsrEngine, ResolvedAsrFiles, resolve_asr_files};
 #[cfg(feature = "asr")]
 use translator_asr::{
-    LanguageDetection, LiveTranscription, SpeechCandidate, SpeechModel, SpokenLanguage,
+    Endpointer, LanguageDetection, LiveTranscription, SpeechCandidate, SpeechModel, SpokenLanguage,
     TranscriptionListener,
 };
 
@@ -898,6 +898,13 @@ impl TranslatorSession {
                 language: files.model_language,
             },
         }
+    }
+
+    #[cfg(feature = "asr")]
+    pub fn speech_endpointer(&self, language_code: &str) -> Result<Endpointer, TranslatorError> {
+        let files = self.installed_asr_files(&LanguageCode::from(language_code))?;
+        Endpointer::load(&self.speech_model(files).vad)
+            .map_err(|error| TranslatorError::asr(error.to_string()))
     }
 
     #[cfg(feature = "asr")]

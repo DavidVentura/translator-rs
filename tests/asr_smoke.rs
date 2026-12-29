@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use translator::asr::{
     PushError, SAMPLE_RATE, TranscribedWord, TranscriptionError, TranscriptionEvent,
-    TranscriptionListener, transcript_text,
+    TranscriptionListener, Utterance, transcript_text,
 };
 use translator::catalog::{FsPackInstallChecker, TaskInstall};
 use translator::{DownloadEncoding, DownloadPlan, Feature, StageTarget, TranslatorSession};
@@ -186,6 +186,7 @@ fn transcribes_speech_around_a_pause_from_a_gzip_install() {
     );
 
     commits_before_the_end_and_flushes_on_finish(&session);
+    hears_when_the_speaker_is_done(&session);
     cancelling_silences_the_listener(&session);
     a_corrupt_model_fails_through_the_listener(&session, &base.0);
 }
@@ -252,6 +253,29 @@ fn commits_before_the_end_and_flushes_on_finish(session: &TranslatorSession) {
         "{:?}",
         flushed[0]
     );
+}
+
+fn hears_when_the_speaker_is_done(session: &TranslatorSession) {
+    let speech = sample("samples/en/hfc_female_medium.wav");
+    let silence = vec![0.0; 10 * SAMPLE_RATE as usize];
+    let heard = |audio: &[f32]| {
+        let mut endpointer = session.speech_endpointer("en").expect("vad is installed");
+        audio
+            .chunks(CHUNK_SAMPLES)
+            .map(|chunk| endpointer.hear(chunk))
+            .collect::<Vec<_>>()
+    };
+
+    let spoken = heard(&[speech.as_slice(), &silence].concat());
+    assert_eq!(spoken[0], Utterance::Awaited);
+    let over_at = spoken
+        .iter()
+        .position(|utterance| *utterance == Utterance::Over)
+        .expect("the speaker stops");
+    assert!(over_at * CHUNK_SAMPLES > speech.len() - SAMPLE_RATE as usize);
+    assert!(over_at * CHUNK_SAMPLES < speech.len() + 3 * SAMPLE_RATE as usize);
+
+    assert_eq!(heard(&silence).last(), Some(&Utterance::NeverStarted));
 }
 
 fn cancelling_silences_the_listener(session: &TranslatorSession) {
