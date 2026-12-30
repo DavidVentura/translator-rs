@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use crate::bergamot::{BergamotEngine, ModelPaths, TranslateCtx};
@@ -89,10 +90,11 @@ impl<'a> Translator<'a> {
         })?;
         ensure_plan_loaded(self.engine, &plan).map_err(TranslatorError::translation)?;
         let mut result = translate_lines_preserving(normalized, |inputs| {
+            let engine_inputs = strip_zwsp_all(&plan, &inputs);
             match plan.steps.as_slice() {
                 [step] => self
                     .engine
-                    .translate_multiple_with_alternatives(&inputs, &step.cache_key)
+                    .translate_multiple_with_alternatives(&engine_inputs, &step.cache_key)
                     .map_err(TranslatorError::translation),
                 // Pivot (e.g. nl->en->es): translate the first hop plainly, then
                 // run the final hop with alternatives so the offered swaps are in
@@ -100,7 +102,7 @@ impl<'a> Translator<'a> {
                 [first, second] => {
                     let intermediate = self
                         .engine
-                        .translate_multiple(&inputs, &first.cache_key)
+                        .translate_multiple(&engine_inputs, &first.cache_key)
                         .map_err(TranslatorError::translation)?;
                     self.engine
                         .translate_multiple_with_alternatives(&intermediate, &second.cache_key)
@@ -137,18 +139,26 @@ impl<'a> Translator<'a> {
             ))
         })?;
         ensure_plan_loaded(self.engine, &plan).map_err(TranslatorError::translation)?;
+        let engine_source = strip_zwsp(&plan, source);
         match plan.steps.as_slice() {
-            [step] => self
-                .engine
-                .steer(source, forced_prefix, &step.cache_key)
-                .map_err(TranslatorError::translation),
+            [step] => {
+                let mut result = self
+                    .engine
+                    .steer(&engine_source, forced_prefix, &step.cache_key)
+                    .map_err(TranslatorError::translation)?;
+                // Return the caller's text, as translate_text_with_alternatives does.
+                if let Cow::Owned(_) = engine_source {
+                    result.source_text = source.to_string();
+                }
+                Ok(result)
+            }
             // Pivot: re-derive the intermediate (nl->en), then force the target
             // prefix on the final hop (en->es). Keep the original `source` so a
             // follow-up steer routes the same way.
             [first, second] => {
                 let intermediate = self
                     .engine
-                    .translate_multiple(&[source.to_string()], &first.cache_key)
+                    .translate_multiple(&[engine_source.into_owned()], &first.cache_key)
                     .map_err(TranslatorError::translation)?;
                 let pivot = intermediate.into_iter().next().unwrap_or_default();
                 let mut result = self
@@ -582,9 +592,10 @@ pub fn execute_translation_plan(
     texts: &[String],
 ) -> Result<Vec<String>, String> {
     ensure_plan_loaded(engine, plan)?;
+    let inputs = strip_zwsp_all(plan, texts);
     match plan.steps.as_slice() {
-        [step] => engine.translate_multiple(texts, &step.cache_key),
-        [first, second] => engine.pivot_multiple(&first.cache_key, &second.cache_key, texts),
+        [step] => engine.translate_multiple(&inputs, &step.cache_key),
+        [first, second] => engine.pivot_multiple(&first.cache_key, &second.cache_key, &inputs),
         _ => Ok(Vec::new()),
     }
 }
@@ -598,10 +609,11 @@ pub fn execute_translation_plan_ctx(
     ctx: &TranslateCtx,
 ) -> Result<Option<Vec<String>>, String> {
     ensure_plan_loaded(engine, plan)?;
+    let inputs = strip_zwsp_all(plan, texts);
     match plan.steps.as_slice() {
-        [step] => engine.translate_multiple_ctx(texts, &step.cache_key, ctx),
+        [step] => engine.translate_multiple_ctx(&inputs, &step.cache_key, ctx),
         [first, second] => {
-            engine.pivot_multiple_ctx(&first.cache_key, &second.cache_key, texts, ctx)
+            engine.pivot_multiple_ctx(&first.cache_key, &second.cache_key, &inputs, ctx)
         }
         _ => Ok(Some(Vec::new())),
     }
@@ -618,13 +630,17 @@ pub fn execute_translation_plan_with_alignment(
             log::trace!("[bergamot in {i}/{}] {:?}", texts.len(), t);
         }
     }
-    let result = match plan.steps.as_slice() {
-        [step] => engine.translate_multiple_with_alignment(texts, &step.cache_key),
+    let inputs = strip_zwsp_all(plan, texts);
+    let mut result = match plan.steps.as_slice() {
+        [step] => engine.translate_multiple_with_alignment(&inputs, &step.cache_key),
         [first, second] => {
-            engine.pivot_multiple_with_alignment(&first.cache_key, &second.cache_key, texts)
+            engine.pivot_multiple_with_alignment(&first.cache_key, &second.cache_key, &inputs)
         }
         _ => Ok(Vec::new()),
     }?;
+    if let Cow::Owned(_) = inputs {
+        restore_zwsp_offsets(texts, &mut result);
+    }
     if log::log_enabled!(log::Level::Trace) {
         for (i, t) in result.iter().enumerate() {
             log::trace!(
@@ -646,16 +662,21 @@ pub fn execute_translation_plan_with_alignment_ctx(
     ctx: &TranslateCtx,
 ) -> Result<Option<Vec<TranslationWithAlignment>>, String> {
     ensure_plan_loaded(engine, plan)?;
-    match plan.steps.as_slice() {
-        [step] => engine.translate_multiple_with_alignment_ctx(texts, &step.cache_key, ctx),
+    let inputs = strip_zwsp_all(plan, texts);
+    let mut result = match plan.steps.as_slice() {
+        [step] => engine.translate_multiple_with_alignment_ctx(&inputs, &step.cache_key, ctx),
         [first, second] => engine.pivot_multiple_with_alignment_ctx(
             &first.cache_key,
             &second.cache_key,
-            texts,
+            &inputs,
             ctx,
         ),
         _ => Ok(Some(Vec::new())),
+    }?;
+    if let (Cow::Owned(_), Some(result)) = (&inputs, &mut result) {
+        restore_zwsp_offsets(texts, result);
     }
+    Ok(result)
 }
 
 /// HTML translation runs entirely Rust-side: html5ever parses each fragment,
@@ -681,6 +702,53 @@ pub fn translate_html_via_dom(
     _fragments: &[String],
 ) -> Result<Vec<String>, String> {
     Err("HTML translation requires the `html` feature".to_string())
+}
+
+const ZWSP: char = '\u{200b}';
+
+/// Khmer text often marks word breaks with U+200B (zero-width space). The km-en model was
+/// trained on text with U+200B removed, and SentencePiece turns a lone U+200B into a space
+/// piece the model never saw. U+200C and U+200D are kept: they change how letters join.
+fn strips_zwsp(plan: &TranslationPlan) -> bool {
+    plan.steps
+        .first()
+        .is_some_and(|step| step.from_code == "km")
+}
+
+fn strip_zwsp<'a>(plan: &TranslationPlan, text: &'a str) -> Cow<'a, str> {
+    if strips_zwsp(plan) && text.contains(ZWSP) {
+        Cow::Owned(text.replace(ZWSP, ""))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+fn strip_zwsp_all<'a>(plan: &TranslationPlan, texts: &'a [String]) -> Cow<'a, [String]> {
+    if strips_zwsp(plan) && texts.iter().any(|text| text.contains(ZWSP)) {
+        Cow::Owned(texts.iter().map(|text| text.replace(ZWSP, "")).collect())
+    } else {
+        Cow::Borrowed(texts)
+    }
+}
+
+/// Alignment source offsets (chars) index the stripped text, but callers (ODT and PDF style
+/// spans, HTML leaves, OCR bold ranges) index their own. Move each boundary to the original
+/// position of the kept char it sits before, so a stripped U+200B joins the token before it.
+fn restore_zwsp_offsets(originals: &[String], results: &mut [TranslationWithAlignment]) {
+    for (original, result) in originals.iter().zip(results) {
+        let kept: Vec<u64> = (0..)
+            .zip(original.chars())
+            .filter(|&(_, c)| c != ZWSP)
+            .map(|(i, _)| i)
+            .collect();
+        let len = original.chars().count() as u64;
+        let at = |i: u64| kept.get(i as usize).copied().unwrap_or(len);
+        for a in &mut result.alignments {
+            a.src_begin = at(a.src_begin);
+            a.src_end = at(a.src_end);
+        }
+        result.source_text.clone_from(original);
+    }
 }
 
 fn ensure_plan_loaded(engine: &mut BergamotEngine, plan: &TranslationPlan) -> Result<(), String> {
@@ -745,5 +813,61 @@ mod tests {
         // Line one starts at char 0; line two starts after "Hello world." (12) +
         // two '\n' separators = char 14.
         assert_eq!(spans, vec![(0, 5), (14, 19)]);
+    }
+
+    fn plan_from(from_codes: &[&str]) -> TranslationPlan {
+        let step = |from: &&str| TranslationStep {
+            from_code: from.to_string(),
+            to_code: String::new(),
+            cache_key: String::new(),
+            paths: ModelPaths {
+                model: PathBuf::new(),
+                vocabulary: PathBuf::new(),
+                shortlist: None,
+                target_vocabulary: None,
+            },
+        };
+        TranslationPlan {
+            steps: from_codes.iter().map(step).collect(),
+        }
+    }
+
+    #[test]
+    fn strips_zwsp_only_from_khmer_source() {
+        let texts = vec![" ក\u{200b}ខ\u{200c}គ\u{200d}ឃ ".to_string()];
+        // km->en and the first hop of km->en->es lose U+200B and nothing else.
+        for khmer in [plan_from(&["km"]), plan_from(&["km", "en"])] {
+            assert_eq!(strip_zwsp_all(&khmer, &texts)[0], " កខ\u{200c}គ\u{200d}ឃ ");
+            assert_eq!(strip_zwsp(&khmer, &texts[0]), " កខ\u{200c}គ\u{200d}ឃ ");
+        }
+        // Other source languages, and km->km (no steps), see the caller's text unchanged.
+        for other in [plan_from(&["th"]), plan_from(&["en", "km"]), plan_from(&[])] {
+            assert!(matches!(strip_zwsp_all(&other, &texts), Cow::Borrowed(_)));
+            assert!(matches!(strip_zwsp(&other, &texts[0]), Cow::Borrowed(_)));
+        }
+    }
+
+    #[test]
+    fn restores_alignment_offsets_onto_the_original_text() {
+        // U+200B at the start, a run of two inside and one at the end; stripped: "ab cd".
+        let original = "\u{200b}ab\u{200b}\u{200b} cd\u{200b}".to_string();
+        let span = |src_begin, src_end| TokenAlignment {
+            src_begin,
+            src_end,
+            tgt_begin: 0,
+            tgt_end: 0,
+        };
+        let mut results = vec![TranslationWithAlignment {
+            source_text: "ab cd".to_string(),
+            translated_text: String::new(),
+            alignments: vec![span(0, 2), span(3, 5), span(5, 5)],
+        }];
+        restore_zwsp_offsets(std::slice::from_ref(&original), &mut results);
+        assert_eq!(results[0].source_text, original);
+        // "ab" -> chars 1..5 (with the run after it), "cd" -> 6..9, the empty end span -> 9..9.
+        assert_eq!(
+            results[0].alignments,
+            vec![span(1, 5), span(6, 9), span(9, 9)]
+        );
     }
 }
