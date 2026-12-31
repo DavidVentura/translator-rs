@@ -91,7 +91,12 @@ pub fn detect_language_robust_code(
         [] => return None,
         [only] => return Some((*only).clone()),
         _ if script.uses_word_spacing() => {
-            let words = complete_words(text);
+            // A brand or loan word in another script says nothing about which of the
+            // candidates this is, but makes cld2 call the whole text unreliable.
+            let words: Vec<&str> = complete_words(text)
+                .into_iter()
+                .filter(|word| Script::dominant(word).is_none_or(|own| own == script))
+                .collect();
             if words.len() < MIN_WORDS {
                 return None;
             }
@@ -161,6 +166,13 @@ mod tests {
     fn detect(text: &str, available: &[&str]) -> Option<String> {
         detect_language_robust_code(text, None, &languages(available))
             .map(|c| c.as_str().to_string())
+    }
+
+    #[test]
+    fn a_word_in_another_script_does_not_hide_the_language() {
+        let available = ["en", "ru", "uk", "bg"];
+        let sign = "Тест на COVID-19 в общественной зоне Зала прилетов";
+        assert_eq!(detect(sign, &available).as_deref(), Some("ru"));
     }
 
     #[test]
