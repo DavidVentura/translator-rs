@@ -40,7 +40,9 @@ use imageproc::drawing::{
 };
 use imageproc::point::Point;
 use imageproc::rect::Rect as ImgRect;
+use translator::catalog::InkKind;
 use translator::ocr::Rect;
+use translator::ppocr::PpocrInkSpec;
 use translator::ppocr::{PpocrEngine, PpocrProfile, PpocrRecognizerSpec};
 use translator::{DetectedTextBox, PpocrScript};
 
@@ -80,17 +82,21 @@ fn visual_color_matting_for_live_label() {
         model_path: rec_path,
         keys_path,
     };
-    let ink_path = det_path
+    let ink = det_path
         .parent()
         .map(|d| d.join("ink.mnn"))
-        .filter(|p| p.exists());
+        .filter(|p| p.exists())
+        .map(|model_path| PpocrInkSpec {
+            kind: InkKind::Matte,
+            model_path,
+        });
     let engine = PpocrEngine::load(
         &det_path,
         None,
         None,
         vec![recognizer_spec],
         std::num::NonZeroUsize::new(1).expect("non-zero thread count"),
-        ink_path.as_deref(),
+        ink.as_ref(),
     )
     .expect("load ppocr");
     let t_detect = Instant::now();

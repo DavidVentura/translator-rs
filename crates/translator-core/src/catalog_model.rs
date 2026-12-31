@@ -125,6 +125,64 @@ impl FileRole {
     }
 }
 
+/// What an OCR file is, for the code that runs it. Files sharing a role can be different kinds of
+/// model, so an install upgrades from one to another. A recognizer's keys carry its kind, which
+/// keeps the pair together when a build knows only the older one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OcrFileKind {
+    Dbnet,
+    ScriptClassifier(ScriptClassifierKind),
+    LcnetOrientation,
+    Ink(InkKind),
+    Ctc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScriptClassifierKind {
+    /// PaddleOCR's whole-line model over ten scripts.
+    Pulc,
+    /// Our own model, which names the script of every slice of a line.
+    Slices,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InkKind {
+    Matte,
+    Bold,
+    BoldRule,
+    BoldRuleColor,
+}
+
+impl InkKind {
+    pub fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "matte" => Some(Self::Matte),
+            "bold" => Some(Self::Bold),
+            "boldRule" => Some(Self::BoldRule),
+            "boldRuleColor" => Some(Self::BoldRuleColor),
+            _ => None,
+        }
+    }
+}
+
+impl OcrFileKind {
+    pub fn from_wire(role: &FileRole, kind: &str) -> Option<Self> {
+        match (role, kind) {
+            (FileRole::Detector, "dbnet") => Some(Self::Dbnet),
+            (FileRole::ScriptClassifier, "pulc") => {
+                Some(Self::ScriptClassifier(ScriptClassifierKind::Pulc))
+            }
+            (FileRole::ScriptClassifier, "slices") => {
+                Some(Self::ScriptClassifier(ScriptClassifierKind::Slices))
+            }
+            (FileRole::TextlineOrientation, "lcnet") => Some(Self::LcnetOrientation),
+            (FileRole::Ink, kind) => InkKind::from_wire(kind).map(Self::Ink),
+            (FileRole::Recognizer | FileRole::Keys, "ctc") => Some(Self::Ctc),
+            _ => None,
+        }
+    }
+}
+
 /// Whether a catalog file is needed for its pack to count as installed. A
 /// `Required` file that is absent marks the pack incomplete (the language shows
 /// as missing and the file is force-downloaded). An `Optional` file that is
@@ -150,6 +208,8 @@ pub struct AssetFileV2 {
     pub priority: i32,
     pub requirement: FileRequirement,
     pub replaces: Vec<String>,
+    /// Set on the files of OCR packs. Elsewhere the pack's engine or kind says how to run them.
+    pub ocr_kind: Option<OcrFileKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -417,8 +477,23 @@ pub struct ResolvedAsrFiles {
     pub model_language: AsrModelLanguage,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DictionaryEngine {
+    Tarkka,
+}
+
+impl DictionaryEngine {
+    pub fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "tarkka" => Some(Self::Tarkka),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DictionaryPack {
+    pub engine: DictionaryEngine,
     pub language: Option<String>,
     pub dictionary_code: String,
     pub metadata: Option<AssetPackMetadataV2>,

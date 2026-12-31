@@ -30,9 +30,11 @@ use image::{DynamicImage, ImageDecoder, ImageReader, Rgba, RgbaImage};
 use imageproc::drawing::draw_hollow_rect_mut;
 use imageproc::rect::Rect as ImgRect;
 use translator::DetectedTextBox;
+use translator::catalog::InkKind;
 use translator::color_matting::{MattedStrip, mat_detections, union_ink_mask};
 use translator::ocr::{ReadingOrder, Rect, TextBlock, TextLine};
 use translator::overlay::prepare_overlay_image;
+use translator::ppocr::PpocrInkSpec;
 use translator::ppocr::{PpocrEngine, PpocrProfile};
 use translator::settings::BackgroundMode;
 
@@ -135,7 +137,10 @@ fn run_case(image_path: &str, case: &str) {
         None,
         vec![],
         std::num::NonZeroUsize::new(1).expect("non-zero thread count"),
-        Some(&ink_path),
+        Some(&PpocrInkSpec {
+            kind: InkKind::Matte,
+            model_path: ink_path,
+        }),
     )
     .expect("load ppocr");
     let det_boxes = engine
@@ -501,7 +506,10 @@ fn overlay_case(image_path: &str, case: &str) {
         None,
         vec![],
         std::num::NonZeroUsize::new(1).expect("non-zero thread count"),
-        Some(&ink_path),
+        Some(&PpocrInkSpec {
+            kind: InkKind::Matte,
+            model_path: ink_path,
+        }),
     )
     .expect("load ppocr");
     let det = engine

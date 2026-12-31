@@ -1,11 +1,13 @@
 //! On-device ink-matte benchmark: detect once, then time `ink_masks` over several runs.
 //! No ort/viz deps so it cross-compiles for Android with just `--features ppocr`.
 //!
-//!   ink_bench <det.mnn> <ink.mnn> <image.jpg> [runs]
+//!   ink_bench <det.mnn> <ink.mnn> <ink kind> <image.jpg> [runs]
 
 use std::path::PathBuf;
 use std::time::Instant;
 
+use translator::catalog::InkKind;
+use translator::ppocr::PpocrInkSpec;
 use translator::ppocr::{PpocrEngine, PpocrProfile};
 
 struct StderrLog;
@@ -23,14 +25,19 @@ fn main() {
     let _ = log::set_logger(&StderrLog);
     log::set_max_level(log::LevelFilter::Info);
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 4 {
-        eprintln!("usage: ink_bench <det.mnn> <ink.mnn> <image> [runs]");
+    if args.len() < 5 {
+        eprintln!(
+            "usage: ink_bench <det.mnn> <ink.mnn> <matte|bold|boldRule|boldRuleColor> <image> [runs]"
+        );
         std::process::exit(1);
     }
     let det = PathBuf::from(&args[1]);
-    let ink = PathBuf::from(&args[2]);
-    let image = image::open(&args[3]).expect("open image");
-    let runs: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(5);
+    let ink = PpocrInkSpec {
+        kind: InkKind::from_wire(&args[3]).expect("known ink kind"),
+        model_path: PathBuf::from(&args[2]),
+    };
+    let image = image::open(&args[4]).expect("open image");
+    let runs: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(5);
 
     let engine = PpocrEngine::load(
         &det,

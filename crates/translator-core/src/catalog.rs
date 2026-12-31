@@ -7,13 +7,14 @@ mod wire;
 
 pub use model::{
     AsrEngine, AsrModelLanguage, AsrPack, AssetFileV2, AssetPackMetadataV2, CatalogSourcesV2,
-    DeletePlan, DictionaryInfo, DownloadPlan, DownloadTask, FileRequirement, FileRole,
-    InstallMarker, InstalledTtsPack, LangAvailability, LanguageCatalog, LanguageFeature,
-    LanguageTtsRegionV2, LanguageTtsV2, MigrationAction, MigrationEntry, MigrationJob, OcrEngine,
-    OcrPack, PackKind, PackRecord, PpocrScript, ResolvedAsrFiles, ResolvedTtsVoiceFiles,
-    TaskInstall, TinyTranslateComponent, TinyTranslateDirection, TranslationEngineKind,
-    TranslationFiles, TranslationPack, TtsSpeakerEntry, TtsVoicePackInfo, TtsVoicePickerRegion,
-    ZipArchive, translation_direction_from_files,
+    DeletePlan, DictionaryEngine, DictionaryInfo, DownloadPlan, DownloadTask, FileRequirement,
+    FileRole, InkKind, InstallMarker, InstalledTtsPack, LangAvailability, LanguageCatalog,
+    LanguageFeature, LanguageTtsRegionV2, LanguageTtsV2, MigrationAction, MigrationEntry,
+    MigrationJob, OcrEngine, OcrFileKind, OcrPack, PackKind, PackRecord, PpocrScript,
+    ResolvedAsrFiles, ResolvedTtsVoiceFiles, ScriptClassifierKind, TaskInstall,
+    TinyTranslateComponent, TinyTranslateDirection, TranslationEngineKind, TranslationFiles,
+    TranslationPack, TtsSpeakerEntry, TtsVoicePackInfo, TtsVoicePickerRegion, ZipArchive,
+    translation_direction_from_files,
 };
 pub use planner::{
     AsrOverview, CatalogSnapshot, FsPackInstallChecker, LanguageAvailabilityRow, LanguageOverview,

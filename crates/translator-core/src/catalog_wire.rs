@@ -8,11 +8,11 @@ use crate::tts::TtsEngine;
 
 use super::model::{
     AsrEngine, AsrModelLanguage, AsrPack, AssetFileV2, AssetPackMetadataV2, CatalogSourcesV2,
-    DictionaryPack, FileRequirement, FileRole, InstallMarker, LanguageAsr, LanguageCatalog,
-    LanguageFeature, LanguageInfo, LanguageResources, LanguageTtsRegionV2, LanguageTtsV2,
-    MigrationEntry, OcrPack, PackKind, PackRecord, PpocrScript, SupportPack,
-    TinyTranslateComponent, TranslationEngineKind, TranslationPack, TtsPack, ZipArchive,
-    tts_pack_ids_from_config,
+    DictionaryEngine, DictionaryPack, FileRequirement, FileRole, InstallMarker, LanguageAsr,
+    LanguageCatalog, LanguageFeature, LanguageInfo, LanguageResources, LanguageTtsRegionV2,
+    LanguageTtsV2, MigrationEntry, OcrFileKind, OcrPack, PackKind, PackRecord, PpocrScript,
+    SupportPack, TinyTranslateComponent, TranslationEngineKind, TranslationPack, TtsPack,
+    ZipArchive, tts_pack_ids_from_config,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -94,6 +94,8 @@ struct AssetFileWire {
     optional: bool,
     #[serde(default)]
     replaces: Vec<String>,
+    #[serde(default)]
+    kind: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
@@ -113,11 +115,6 @@ struct PackCommonWire {
     depends_on: Vec<String>,
 }
 
-// Catalogs written before a second engine existed don't name one.
-fn slimt_engine() -> String {
-    "slimt".to_string()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "feature")]
 enum AssetPackWire {
@@ -127,7 +124,6 @@ enum AssetPackWire {
         to: String,
         #[serde(default)]
         experimental: bool,
-        #[serde(default = "slimt_engine")]
         engine: String,
         #[serde(flatten)]
         common: PackCommonWire,
@@ -172,6 +168,7 @@ enum AssetPackWire {
     },
     #[serde(rename = "dictionary")]
     Dictionary {
+        engine: String,
         language: Option<String>,
         #[serde(rename = "dictionaryCode")]
         dictionary_code: String,
@@ -323,6 +320,7 @@ impl TryFrom<AssetFileWire> for AssetFileV2 {
                 FileRequirement::Required
             },
             replaces: value.replaces,
+            ocr_kind: None,
         })
     }
 }
@@ -368,6 +366,41 @@ fn parse_files(files: Vec<AssetFileWire>) -> Option<Vec<AssetFileV2>> {
         .collect::<Result<Vec<_>, _>>()
         .inspect_err(|error| log::warn!("dropping pack: {error}"))
         .ok()
+}
+
+/// Like `parse_files`, but a file of a kind this build can't run is left out, so that a newer
+/// model in the catalog doesn't replace the one this build can. The pack is dropped only when
+/// that leaves nothing for a role it needs.
+fn parse_ocr_files(files: Vec<AssetFileWire>) -> Option<Vec<AssetFileV2>> {
+    let mut known: Vec<AssetFileV2> = Vec::new();
+    let mut needed: HashSet<FileRole> = HashSet::new();
+    for wire in files {
+        let Some(kind) = wire.kind.clone() else {
+            log::warn!("dropping pack: ocr file {} has no kind", wire.install_path);
+            return None;
+        };
+        let file = parse_files(vec![wire])?.remove(0);
+        if file.requirement == FileRequirement::Required && !matches!(file.role, FileRole::Other(_))
+        {
+            needed.insert(file.role.clone());
+        }
+        let Some(ocr_kind) = OcrFileKind::from_wire(&file.role, &kind) else {
+            log::warn!("skipping {}: unknown kind {kind}", file.install_path);
+            continue;
+        };
+        known.push(AssetFileV2 {
+            ocr_kind: Some(ocr_kind),
+            ..file
+        });
+    }
+    let missing = needed
+        .iter()
+        .find(|role| !known.iter().any(|file| &file.role == *role));
+    if let Some(role) = missing {
+        log::warn!("dropping pack: no {} of a known kind", role.as_str());
+        return None;
+    }
+    Some(known)
 }
 
 impl From<AssetPackMetadataWire> for AssetPackMetadataV2 {
@@ -437,7 +470,7 @@ impl AssetPackWire {
                 let ocr_pack = parse_ocr_pack(&engine, role.as_deref(), script.as_deref())?;
                 PackRecord {
                     id,
-                    files: parse_files(common.files)?,
+                    files: parse_ocr_files(common.files)?,
                     depends_on: common.depends_on,
                     kind: PackKind::Ocr(ocr_pack),
                 }
@@ -472,6 +505,7 @@ impl AssetPackWire {
                 }),
             },
             AssetPackWire::Dictionary {
+                engine,
                 language,
                 dictionary_code,
                 metadata,
@@ -481,6 +515,7 @@ impl AssetPackWire {
                 files: parse_files(common.files)?,
                 depends_on: common.depends_on,
                 kind: PackKind::Dictionary(DictionaryPack {
+                    engine: DictionaryEngine::from_wire(&engine)?,
                     language: normalized(language),
                     dictionary_code,
                     metadata: metadata.map(Into::into),
@@ -743,9 +778,12 @@ pub fn parse_language_catalog(json: &str) -> Result<LanguageCatalog, String> {
     })
 }
 
+/// The first version where every pack or file says which engine or kind it is.
+const MIN_FORMAT_VERSION: i32 = 8;
+
 pub fn parse_and_validate_catalog(json: &str) -> Result<LanguageCatalog, String> {
     let catalog = parse_language_catalog(json)?;
-    if catalog.format_version < 6 {
+    if catalog.format_version < MIN_FORMAT_VERSION {
         return Err(format!(
             "Unsupported catalog formatVersion={}",
             catalog.format_version
@@ -761,7 +799,7 @@ pub fn select_best_catalog<'a>(
     let parse_header = |json: &str| -> Result<CatalogHeaderWire, String> {
         let header =
             serde_json::from_str::<CatalogHeaderWire>(json).map_err(|error| error.to_string())?;
-        if header.format_version < 6 {
+        if header.format_version < MIN_FORMAT_VERSION {
             return Err(format!(
                 "Unsupported catalog formatVersion={}",
                 header.format_version

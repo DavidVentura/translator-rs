@@ -16,7 +16,9 @@
 use std::path::{Path, PathBuf};
 
 use translator::PpocrScript;
+use translator::catalog::InkKind;
 use translator::ocr::{TextBlock, TextLine, group_lines_into_paragraphs};
+use translator::ppocr::PpocrInkSpec;
 use translator::ppocr::{PpocrEngine, PpocrProfile, PpocrRecognizerSpec};
 use translator::text_metrics::measure_line;
 
@@ -71,7 +73,10 @@ fn indented_paragraph_first_line_groups_with_its_body() {
         None,
         vec![spec],
         std::num::NonZeroUsize::new(1).expect("non-zero thread count"),
-        Some(ink.as_path()),
+        Some(&PpocrInkSpec {
+            kind: InkKind::Matte,
+            model_path: ink,
+        }),
     )
     .expect("load ppocr engine");
 

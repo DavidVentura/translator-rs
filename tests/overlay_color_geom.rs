@@ -17,9 +17,11 @@ use std::path::{Path, PathBuf};
 
 use image::{DynamicImage, ImageReader};
 use translator::DetectedTextBox;
+use translator::catalog::InkKind;
 use translator::color_matting::union_ink_mask;
 use translator::ocr::{ReadingOrder, TextBlock, TextLine, sample_line_color};
 use translator::overlay::prepare_overlay_image;
+use translator::ppocr::PpocrInkSpec;
 use translator::ppocr::{PpocrEngine, PpocrProfile};
 use translator::settings::BackgroundMode;
 
@@ -53,7 +55,10 @@ fn run(image: &str) -> Option<Vec<LineColor>> {
         None,
         vec![],
         std::num::NonZeroUsize::new(1).expect("non-zero thread count"),
-        Some(&ink_path),
+        Some(&PpocrInkSpec {
+            kind: InkKind::Matte,
+            model_path: ink_path,
+        }),
     )
     .expect("load ppocr (det + ink)");
     let boxes: Vec<DetectedTextBox> = engine

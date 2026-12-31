@@ -14,8 +14,8 @@ use crate::language::Language;
 use crate::tts::TtsEngine;
 
 use super::model::{
-    DictionaryPack, LanguageInfo, LanguageResources, OcrPack, PackKind, PpocrScript, SupportPack,
-    TranslationEngineKind, TranslationFiles, TranslationPack, TtsPack,
+    DictionaryEngine, DictionaryPack, LanguageInfo, LanguageResources, OcrPack, PackKind,
+    PpocrScript, SupportPack, TranslationEngineKind, TranslationFiles, TranslationPack, TtsPack,
 };
 
 struct FakeInstallChecker {
@@ -58,6 +58,7 @@ fn asset_file(name: &str, install_path: &str, size_bytes: u64) -> AssetFileV2 {
         priority: 0,
         requirement: FileRequirement::Required,
         replaces: Vec::new(),
+        ocr_kind: None,
     }
 }
 
@@ -157,6 +158,7 @@ fn dictionary_pack(
     pack_record(
         id,
         PackKind::Dictionary(DictionaryPack {
+            engine: DictionaryEngine::Tarkka,
             language: Some(language.to_string()),
             dictionary_code: dictionary_code.to_string(),
             metadata,
@@ -1144,8 +1146,8 @@ fn parses_v6_migrations_from_asset() {
 
 #[test]
 fn selects_best_catalog_using_headers_only() {
-    let bundled = r#"{"formatVersion":6,"generatedAt":1}"#;
-    let disk = r#"{"formatVersion":6,"generatedAt":2}"#;
+    let bundled = r#"{"formatVersion":8,"generatedAt":1}"#;
+    let disk = r#"{"formatVersion":8,"generatedAt":2}"#;
 
     let selected = crate::catalog::select_best_catalog(bundled, Some(disk))
         .expect("header-only catalogs should still compare");
@@ -1156,7 +1158,7 @@ fn selects_best_catalog_using_headers_only() {
 fn catalog_json_with_migrations(migrations: &str) -> String {
     format!(
         r#"{{
-          "formatVersion":6,"generatedAt":1,"dictionaryVersion":1,
+          "formatVersion":8,"generatedAt":1,"dictionaryVersion":1,
           "sources":{{"languageIndexVersion":1,"languageIndexUpdatedAt":1,
                       "dictionaryIndexVersion":1,"dictionaryIndexUpdatedAt":1}},
           "languages":{{}},"packs":{{}},
@@ -1189,7 +1191,7 @@ fn parses_migrations_section() {
 #[test]
 fn catalog_without_migrations_is_empty() {
     let json = r#"{
-      "formatVersion":6,"generatedAt":1,"dictionaryVersion":1,
+      "formatVersion":8,"generatedAt":1,"dictionaryVersion":1,
       "sources":{"languageIndexVersion":1,"languageIndexUpdatedAt":1,
                  "dictionaryIndexVersion":1,"dictionaryIndexUpdatedAt":1},
       "languages":{},"packs":{}
@@ -1570,7 +1572,7 @@ fn raw_task_counts_as_installed_by_its_file() {
 fn catalog_json_with_file(file: &str) -> String {
     format!(
         r#"{{
-          "formatVersion":6,"generatedAt":1,"dictionaryVersion":1,
+          "formatVersion":8,"generatedAt":1,"dictionaryVersion":1,
           "sources":{{"languageIndexVersion":1,"languageIndexUpdatedAt":1,
                       "dictionaryIndexVersion":1,"dictionaryIndexUpdatedAt":1}},
           "languages":{{}},
@@ -1716,7 +1718,7 @@ fn kokoro_voice_pack(
 fn kokoro_catalog() -> LanguageCatalog {
     let legacy = format!("\"{LEGACY_VOICES}\"");
     let json = format!(
-        r#"{{"formatVersion":6,"generatedAt":1,"dictionaryVersion":1,
+        r#"{{"formatVersion":8,"generatedAt":1,"dictionaryVersion":1,
           "sources":{{"languageIndexVersion":1,"languageIndexUpdatedAt":1,
                       "dictionaryIndexVersion":1,"dictionaryIndexUpdatedAt":1}},
           "languages":{{{},{},{}}},
@@ -1997,7 +1999,7 @@ fn asr_catalog_json(languages: &[(&str, &str)], extra_packs: &str) -> String {
         .join(",");
     format!(
         r#"{{
-          "formatVersion":6,"generatedAt":1,"dictionaryVersion":1,
+          "formatVersion":8,"generatedAt":1,"dictionaryVersion":1,
           "sources":{{"languageIndexVersion":1,"languageIndexUpdatedAt":1,
                       "dictionaryIndexVersion":1,"dictionaryIndexUpdatedAt":1}},
           "languages":{{{languages}}},
@@ -2208,7 +2210,7 @@ fn tinytranslate_catalog() -> LanguageCatalog {
         )
     };
     let json = format!(
-        r#"{{"formatVersion":6,"generatedAt":0,"dictionaryVersion":1,
+        r#"{{"formatVersion":8,"generatedAt":0,"dictionaryVersion":1,
             "sources":{{"languageIndexVersion":1,"languageIndexUpdatedAt":0,
                         "dictionaryIndexVersion":1,"dictionaryIndexUpdatedAt":0}},
             "languages":{{{},{},{},{}}},
@@ -2352,4 +2354,55 @@ fn translation_pack_for_an_unknown_engine_leaves_the_rest_of_the_catalog_working
 
     assert!(!snapshot.can_translate(&en, &LanguageCode::from("xx")));
     assert!(snapshot.can_translate(&en, &LanguageCode::from("kk")));
+}
+
+fn ocr_catalog(files: &[(&str, &str, i32, Option<&str>)]) -> LanguageCatalog {
+    let files = files
+        .iter()
+        .map(|(name, role, priority, kind)| {
+            let kind = kind.map_or(String::new(), |kind| format!(r#""kind":"{kind}","#));
+            format!(
+                r#"{{"name":"{name}","sizeBytes":1,"installPath":"{name}","url":"https://e/{name}",
+                    {kind}"role":"{role}","priority":{priority}}}"#
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    super::parse_and_validate_catalog(&format!(
+        r#"{{"formatVersion":8,"generatedAt":1,"dictionaryVersion":1,
+            "sources":{{"languageIndexVersion":1,"languageIndexUpdatedAt":1,
+                        "dictionaryIndexVersion":1,"dictionaryIndexUpdatedAt":1}},
+            "languages":{{}},
+            "packs":{{"ocr":{{"feature":"ocr","engine":"ppocr","role":"recognizer","script":"latin",
+                "files":[{files}]}}}}}}"#
+    ))
+    .expect("catalog parses")
+}
+
+#[test]
+fn ocr_files_of_an_unknown_kind_leave_the_older_ones_in_place() {
+    let catalog = ocr_catalog(&[
+        ("old.mnn", "recognizer", 0, Some("ctc")),
+        ("old.txt", "keys", 0, Some("ctc")),
+        ("new.mnn", "recognizer", 1, Some("from-the-future")),
+        ("new.txt", "keys", 1, Some("from-the-future")),
+        ("extra.mnn", "roleFromTheFuture", 0, Some("anything")),
+    ]);
+    let names = catalog.packs["ocr"]
+        .files
+        .iter()
+        .map(|file| file.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, vec!["old.mnn", "old.txt"]);
+}
+
+#[test]
+fn ocr_pack_needs_a_known_kind_for_every_role() {
+    let unreadable = ocr_catalog(&[
+        ("new.mnn", "recognizer", 0, Some("from-the-future")),
+        ("old.txt", "keys", 0, Some("ctc")),
+    ]);
+    assert!(!unreadable.packs.contains_key("ocr"));
+    let unnamed = ocr_catalog(&[("old.mnn", "recognizer", 0, None)]);
+    assert!(!unnamed.packs.contains_key("ocr"));
 }

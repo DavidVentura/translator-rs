@@ -4,7 +4,9 @@ use rayon::prelude::*;
 
 use crate::ppocr::{
     InkChannelOrder, PpocrEngine, PpocrProfile, PpocrScriptClass, PpocrScriptPrediction,
+    PpocrScriptPredictions,
 };
+use crate::script_slices::LineScripts;
 use translator_core::api::{LanguageCode, ScriptedLanguage, TranslatorError};
 use translator_core::catalog::CatalogSnapshot;
 use translator_core::catalog::{OcrPack, PackKind, PpocrScript};
@@ -580,26 +582,47 @@ fn still_ppocr_lines_to_blocks(
     }
 }
 
-/// Map a PULC script class to the best installed PPOCR recognizer script. Tries the
+/// Map a script class to the best installed PPOCR recognizer script. Tries the
 /// specialist first (Eslav for Cyrillic), then a general fallback. Returns `None`
 /// when nothing applicable is installed.
 fn ppocr_script_for_class(ppocr: &PpocrEngine, class: PpocrScriptClass) -> Option<PpocrScript> {
-    let candidates: &[PpocrScript] = match class {
+    let installed: std::collections::HashSet<PpocrScript> = ppocr.installed_scripts().collect();
+    recognizers_for_class(class)
+        .iter()
+        .find(|s| installed.contains(s))
+        .copied()
+}
+
+/// The recognizers that read a script, best first. Empty for scripts nothing reads yet.
+pub fn recognizers_for_class(class: PpocrScriptClass) -> &'static [PpocrScript] {
+    match class {
         PpocrScriptClass::Arabic => &[PpocrScript::Arabic],
-        PpocrScriptClass::Chinese | PpocrScriptClass::Japanese => &[PpocrScript::Cj],
+        PpocrScriptClass::Armenian => &[PpocrScript::Armenian],
+        PpocrScriptClass::Chinese
+        | PpocrScriptClass::Japanese
+        | PpocrScriptClass::ChineseOrJapanese => &[PpocrScript::Cj],
         PpocrScriptClass::Cyrillic => &[PpocrScript::Eslav, PpocrScript::Cyrillic],
         PpocrScriptClass::Devanagari => &[PpocrScript::Devanagari],
-        // PULC's Kannada class is the only one of the merged Indic scripts (bn/gu/kn/ml)
-        // it can name; the other three have no PULC class and reach the Indic recognizer
-        // only via forced-source or the dominant-pack fallback.
-        PpocrScriptClass::Kannada => &[PpocrScript::Indic],
+        PpocrScriptClass::Georgian => &[PpocrScript::Georgian],
+        PpocrScriptClass::Greek => &[PpocrScript::El],
+        PpocrScriptClass::Hebrew => &[PpocrScript::Hebrew],
+        PpocrScriptClass::Bengali
+        | PpocrScriptClass::Gujarati
+        | PpocrScriptClass::Kannada
+        | PpocrScriptClass::Malayalam => &[PpocrScript::Indic],
+        PpocrScriptClass::Gurmukhi | PpocrScriptClass::Odia | PpocrScriptClass::Sinhala => {
+            &[PpocrScript::Indic2]
+        }
         PpocrScriptClass::Korean => &[PpocrScript::Korean],
         PpocrScriptClass::Tamil => &[PpocrScript::Ta],
         PpocrScriptClass::Telugu => &[PpocrScript::Te],
+        PpocrScriptClass::Thai => &[PpocrScript::Th],
         PpocrScriptClass::Latin => &[PpocrScript::Latin],
-    };
-    let installed: std::collections::HashSet<PpocrScript> = ppocr.installed_scripts().collect();
-    candidates.iter().find(|s| installed.contains(s)).copied()
+        PpocrScriptClass::Ethiopic
+        | PpocrScriptClass::Khmer
+        | PpocrScriptClass::Lao
+        | PpocrScriptClass::Myanmar => &[],
+    }
 }
 
 pub fn recognizer_script_for_language(
@@ -630,12 +653,71 @@ const PPOCR_ROUTE_DOMINANT_MIN_RATIO: f32 = 0.55;
 const PPOCR_ROUTE_MINOR_KEEP_RATIO: f32 = 0.20;
 const PPOCR_ROUTE_SMOOTH_MIN_CLASSIFIED: usize = 8;
 
+/// Below this share, the other script in a line is more likely the classifier's doubt than text.
+const PPOCR_ROUTE_MIXED_MIN_SHARE: f32 = 0.25;
+
+/// Pick each strip's recognizer from what the classifier said about it.
+pub fn route_ppocr_predictions(
+    ppocr: &PpocrEngine,
+    predictions: &PpocrScriptPredictions,
+    boxes: &[DetectedTextBox],
+) -> Result<Vec<PpocrScript>, TranslatorError> {
+    match predictions {
+        PpocrScriptPredictions::Pulc(predictions) => {
+            route_pulc_predictions(ppocr, predictions, boxes)
+        }
+        PpocrScriptPredictions::Slices(lines) => {
+            route_line_scripts(lines, |class| ppocr_script_for_class(ppocr, class))
+        }
+    }
+}
+
+/// Send each line to the recognizer for its own script. The scripts the photo surely has settle
+/// the lines the classifier is unsure of. They also claim lines they share with Latin: every
+/// recognizer reads Latin, and the Latin one reads nothing else.
+fn route_line_scripts(
+    lines: &[LineScripts],
+    recognizer: impl Fn(PpocrScriptClass) -> Option<PpocrScript>,
+) -> Result<Vec<PpocrScript>, TranslatorError> {
+    let sure: Vec<Option<PpocrScript>> = lines
+        .iter()
+        .map(|line| line.confident().and_then(|top| recognizer(top.class)))
+        .collect();
+    let seen: Vec<PpocrScript> = sure.iter().flatten().copied().collect();
+    let Some(dominant) = dominant_script(&seen) else {
+        return Err(TranslatorError::ocr(
+            "could not classify script for any detected text strip",
+        ));
+    };
+    Ok(lines
+        .iter()
+        .zip(sure)
+        .map(|(line, sure)| {
+            let shared_with = || {
+                line.ranked()
+                    .iter()
+                    .filter(|part| part.score >= PPOCR_ROUTE_MIXED_MIN_SHARE)
+                    .filter_map(|part| recognizer(part.class))
+                    .filter(|script| seen.contains(script))
+            };
+            match sure {
+                Some(script) if script != PpocrScript::Latin => script,
+                _ => shared_with()
+                    .find(|script| *script != PpocrScript::Latin)
+                    .or(sure)
+                    .or_else(|| shared_with().next())
+                    .unwrap_or(dominant),
+            }
+        })
+        .collect())
+}
+
 /// Resolve per-strip PULC predictions into per-strip PPOCR recognizer scripts. Strips
 /// PULC could not classify fall back to the dominant classified script; minority
 /// scripts below `PPOCR_ROUTE_MINOR_KEEP_RATIO` are folded into the dominant; Latin
 /// strips in an otherwise single non-Latin batch fold into that non-Latin script
 /// (PPOCR's non-Latin recognizers can handle Latin glyphs but not vice versa).
-pub fn route_ppocr_predictions(
+fn route_pulc_predictions(
     ppocr: &PpocrEngine,
     predictions: &[Option<PpocrScriptPrediction>],
     boxes: &[DetectedTextBox],
@@ -735,7 +817,7 @@ fn dominant_script(scripts: &[PpocrScript]) -> Option<PpocrScript> {
             },
         )
         .into_iter()
-        .max_by_key(|(_, count)| *count)
+        .max_by_key(|(script, count)| (*count, *script != PpocrScript::Latin, script.as_slug()))
         .map(|(script, _)| script)
 }
 
@@ -1367,6 +1449,55 @@ pub fn retranslate_overlay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn route(lines: &[&[(PpocrScriptClass, f32)]]) -> Vec<PpocrScript> {
+        let lines: Vec<LineScripts> = lines.iter().map(|line| LineScripts::new(line)).collect();
+        route_line_scripts(&lines, |class| {
+            recognizers_for_class(class)
+                .iter()
+                .find(|script| **script != PpocrScript::Th)
+                .copied()
+        })
+        .expect("routed")
+    }
+
+    #[test]
+    fn a_rare_script_on_a_sign_keeps_its_own_recognizer() {
+        use PpocrScriptClass::{Armenian, Cyrillic, Latin};
+        let latin: &[(PpocrScriptClass, f32)] = &[(Latin, 0.9)];
+        let mut lines = vec![latin; 10];
+        lines.extend([&[(Armenian, 0.9)][..], &[(Cyrillic, 0.8)][..]]);
+        let routed = route(&lines);
+        assert!(routed[..10].iter().all(|s| *s == PpocrScript::Latin));
+        assert_eq!(routed[10..], [PpocrScript::Armenian, PpocrScript::Eslav]);
+    }
+
+    #[test]
+    fn the_rest_of_the_photo_settles_mixed_and_unsure_lines() {
+        use PpocrScriptClass::{Cyrillic, Greek, Latin, Thai};
+        let routed = route(&[
+            &[(Cyrillic, 0.9)],
+            &[(Latin, 0.65), (Cyrillic, 0.3)],
+            &[(Greek, 0.4), (Cyrillic, 0.35)],
+            &[(Latin, 0.7), (Greek, 0.3)],
+            &[(Cyrillic, 0.9)],
+            &[],
+            &[(Thai, 0.9)],
+        ]);
+        let cyrillic = PpocrScript::Eslav;
+        assert_eq!(
+            routed,
+            [
+                cyrillic,
+                cyrillic,
+                cyrillic,
+                PpocrScript::Latin,
+                cyrillic,
+                cyrillic,
+                cyrillic
+            ]
+        );
+    }
 
     fn languages(list: &[(&str, Script)]) -> Vec<ScriptedLanguage> {
         list.iter()

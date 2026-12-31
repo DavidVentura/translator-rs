@@ -79,7 +79,7 @@ for fn in images:
     ImageOps.exif_transpose(Image.open(f"{SRC}/{fn}")).convert("RGB").save(up, quality=95)
     vdir = f"{OUT}/viz/{name}"
     r = subprocess.run(
-        [VIZ, up, "--model-dir", V5, "--ink", INK_MNN,
+        [VIZ, up, "--model-dir", V5, "--ink", f"bold:{INK_MNN}",
          "--stages", "boxes,oriented-boxes,deskewed,ink", "--out", vdir],
         capture_output=True, text=True, timeout=300,
     )

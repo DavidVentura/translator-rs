@@ -3,21 +3,23 @@ use std::sync::Arc;
 
 use translator_core::api::{TranslatorError, TranslatorErrorKind};
 use translator_core::catalog::{
-    CatalogSnapshot, FileRole, OcrPack, PackKind, PackRecord, PpocrScript,
+    AssetFileV2, CatalogSnapshot, FileRole, OcrFileKind, OcrPack, PackKind, PackRecord, PpocrScript,
 };
 use translator_core::coords::Quadrant;
 use translator_core::ocr::{DetectedTextBox, RecognizedTextLine};
 use translator_raster::live_frame::OrientedImage;
 
 use crate::ocr_runtime::route_ppocr_predictions;
-use crate::ppocr::{PpocrEngine, PpocrProfile, PpocrRecognizerSpec};
+use crate::ppocr::{
+    PpocrClassifierSpec, PpocrEngine, PpocrInkSpec, PpocrProfile, PpocrRecognizerSpec,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PpocrEngineKey {
     detector_path: String,
-    classifier_path: Option<String>,
+    classifier: Option<PpocrClassifierSpec>,
     textline_orientation_path: Option<String>,
-    ink_path: Option<String>,
+    ink: Option<PpocrInkSpec>,
     recognizers: Vec<(PpocrScript, String, String)>,
 }
 
@@ -71,17 +73,29 @@ impl OcrEngine {
         }
 
         let base = std::path::Path::new(&snap.base_dir);
+        let path_of = |file: &AssetFileV2| base.join(&file.install_path);
         let best_present = |pack: &PackRecord, role: &FileRole| {
             pack.role_alternatives(role)
                 .into_iter()
-                .map(|f| base.join(&f.install_path))
-                .find(|path| path.exists())
+                .find(|file| path_of(file).exists())
+                .cloned()
         };
-        let det_path = best_present(det_pack, &FileRole::Detector).ok_or_else(|| {
-            TranslatorError::missing_asset("ppocr detector pack has no detector model on disk")
-        })?;
-        let classifier_path = best_present(det_pack, &FileRole::ScriptClassifier);
-        let textline_orientation_path = best_present(det_pack, &FileRole::TextlineOrientation);
+        let det_path = best_present(det_pack, &FileRole::Detector)
+            .map(|file| path_of(&file))
+            .ok_or_else(|| {
+                TranslatorError::missing_asset("ppocr detector pack has no detector model on disk")
+            })?;
+        let classifier = best_present(det_pack, &FileRole::ScriptClassifier).map(|file| {
+            let Some(OcrFileKind::ScriptClassifier(kind)) = file.ocr_kind else {
+                panic!("{} is not a script classifier", file.install_path);
+            };
+            PpocrClassifierSpec {
+                kind,
+                model_path: path_of(&file),
+            }
+        });
+        let textline_orientation_path =
+            best_present(det_pack, &FileRole::TextlineOrientation).map(|file| path_of(&file));
 
         let mut specs = Vec::new();
         for (pack_id, pack) in &catalog.packs {
@@ -124,17 +138,23 @@ impl OcrEngine {
 
         // Optional ink-matte model. Resolved via the detector pack's declared install
         // path (not det_path.parent() — det may be a different OCR version dir).
-        let ink_path = best_present(det_pack, &FileRole::Ink);
+        let ink = best_present(det_pack, &FileRole::Ink).map(|file| {
+            let Some(OcrFileKind::Ink(kind)) = file.ocr_kind else {
+                panic!("{} is not an ink model", file.install_path);
+            };
+            PpocrInkSpec {
+                kind,
+                model_path: path_of(&file),
+            }
+        });
 
         let key = PpocrEngineKey {
             detector_path: det_path.to_string_lossy().into_owned(),
-            classifier_path: classifier_path
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
+            classifier: classifier.clone(),
             textline_orientation_path: textline_orientation_path
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned()),
-            ink_path: ink_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            ink: ink.clone(),
             recognizers: specs
                 .iter()
                 .map(|s| {
@@ -154,11 +174,11 @@ impl OcrEngine {
         }
         let engine = PpocrEngine::load(
             &det_path,
-            classifier_path.as_deref(),
+            classifier.as_ref(),
             textline_orientation_path.as_deref(),
             specs,
             self.inference_threads,
-            ink_path.as_deref(),
+            ink.as_ref(),
         )?;
         let engine = Arc::new(engine);
         self.warm = Some((key, Arc::clone(&engine)));

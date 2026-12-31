@@ -13,8 +13,9 @@ use rayon::ThreadPool;
 use rayon::prelude::*;
 
 use crate::mnn_inference::{MnnSession, Threading};
+use crate::script_slices::{LineScripts, ScriptSliceModel};
 use translator_core::api::{TranslatorError, TranslatorErrorKind};
-use translator_core::catalog::PpocrScript;
+use translator_core::catalog::{InkKind, PpocrScript, ScriptClassifierKind};
 
 const REC_TARGET_HEIGHT: u32 = 48;
 const REC_WIDTH_BUCKET: usize = 32;
@@ -169,6 +170,22 @@ pub enum PpocrScriptClass {
     Tamil,
     Telugu,
     Latin,
+    Armenian,
+    Bengali,
+    ChineseOrJapanese,
+    Ethiopic,
+    Georgian,
+    Greek,
+    Gujarati,
+    Gurmukhi,
+    Hebrew,
+    Khmer,
+    Lao,
+    Malayalam,
+    Myanmar,
+    Odia,
+    Sinhala,
+    Thai,
 }
 
 impl PpocrScriptClass {
@@ -184,6 +201,22 @@ impl PpocrScriptClass {
             PpocrScriptClass::Tamil => "tamil",
             PpocrScriptClass::Telugu => "telugu",
             PpocrScriptClass::Latin => "latin",
+            PpocrScriptClass::Armenian => "armenian",
+            PpocrScriptClass::Bengali => "bengali",
+            PpocrScriptClass::ChineseOrJapanese => "chinese-japanese",
+            PpocrScriptClass::Ethiopic => "ethiopic",
+            PpocrScriptClass::Georgian => "georgian",
+            PpocrScriptClass::Greek => "greek",
+            PpocrScriptClass::Gujarati => "gujarati",
+            PpocrScriptClass::Gurmukhi => "gurmukhi",
+            PpocrScriptClass::Hebrew => "hebrew",
+            PpocrScriptClass::Khmer => "khmer",
+            PpocrScriptClass::Lao => "lao",
+            PpocrScriptClass::Malayalam => "malayalam",
+            PpocrScriptClass::Myanmar => "myanmar",
+            PpocrScriptClass::Odia => "odia",
+            PpocrScriptClass::Sinhala => "sinhala",
+            PpocrScriptClass::Thai => "thai",
         }
     }
 }
@@ -192,6 +225,23 @@ impl PpocrScriptClass {
 pub struct PpocrScriptPrediction {
     pub class: PpocrScriptClass,
     pub score: f32,
+}
+
+/// What the script classifier said about each strip, by the kind of model that said it.
+#[derive(Debug, Clone)]
+pub enum PpocrScriptPredictions {
+    Pulc(Vec<Option<PpocrScriptPrediction>>),
+    Slices(Vec<LineScripts>),
+}
+
+impl PpocrScriptPredictions {
+    /// Each strip's script where the model was sure of it.
+    pub fn confident(&self) -> Vec<Option<PpocrScriptPrediction>> {
+        match self {
+            Self::Pulc(predictions) => predictions.clone(),
+            Self::Slices(lines) => lines.iter().map(LineScripts::confident).collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -238,6 +288,34 @@ pub struct PpocrInkModel {
     // worker indexes its own session). High-memory load dequantizes int8 weights up front
     // so the conv-only matte uses the fast Winograd/Strassen paths, not per-tile dequant.
     sessions: Vec<Mutex<MnnSession>>,
+    planes: InkPlanes,
+}
+
+/// Where each output of an ink model sits. The matte is always plane 0.
+#[derive(Debug, Clone, Copy)]
+struct InkPlanes {
+    bold: Option<usize>,
+    rule: Option<usize>,
+    /// First of six: ink RGB, then background RGB.
+    color: Option<usize>,
+    count: usize,
+}
+
+impl InkPlanes {
+    fn of(kind: InkKind) -> Self {
+        let (bold, rule, color, count) = match kind {
+            InkKind::Matte => (None, None, None, 1),
+            InkKind::Bold => (Some(1), None, None, 2),
+            InkKind::BoldRule => (Some(1), Some(2), None, 3),
+            InkKind::BoldRuleColor => (Some(1), Some(2), Some(3), 9),
+        };
+        Self {
+            bold,
+            rule,
+            color,
+            count,
+        }
+    }
 }
 
 impl PpocrInkModel {
@@ -246,7 +324,8 @@ impl PpocrInkModel {
     /// 4-level, so strips are padded to a multiple of 16 (48px height already divides).
     const POOL_MULTIPLE: u32 = 16;
 
-    fn load(model_path: &Path) -> Result<Self, TranslatorError> {
+    fn load(spec: &PpocrInkSpec) -> Result<Self, TranslatorError> {
+        let planes = InkPlanes::of(spec.kind);
         // `load_conv` (MemoryMode::High) dequantizes the weight-quant model at load and
         // runs the all-3x3 UNet through MNN's Winograd path — measured ~2x faster on
         // device than full-int8 + sdot GEMM (Winograd wins for these small 3x3 convs).
@@ -255,16 +334,16 @@ impl PpocrInkModel {
         let mut sessions = Vec::with_capacity(n);
         for _ in 0..n {
             sessions.push(Mutex::new(MnnSession::load_conv(
-                model_path,
+                &spec.model_path,
                 Threading::Single,
             )?));
         }
-        Ok(Self { sessions })
+        Ok(Self { sessions, planes })
     }
 }
 
-/// One box's ink-model output, 0..255 at the 48px strip height. Channels are detected from the
-/// model's output depth, so older models load and run unchanged:
+/// One box's ink-model output, 0..255 at the 48px strip height. Which channels there are follows
+/// from the model's `InkKind`, so older models load and run unchanged:
 /// - `matte` (ch0) always present;
 /// - `bold` (ch1) present for a 2-channel bold model, `None` for the legacy matte-only model;
 /// - `rule` (ch2) present for a 3-channel model: per-pixel under/strike/over-line coverage
@@ -434,8 +513,9 @@ pub struct PpocrRecognizer {
     pool: ThreadPool,
 }
 
-pub struct PpocrScriptClassifier {
-    session: MnnSession,
+pub(crate) enum PpocrScriptClassifier {
+    Pulc(MnnSession),
+    Slices(ScriptSliceModel),
 }
 
 /// Binary 0°/180° label out of the textline orientation model. Resolving the
@@ -455,6 +535,18 @@ pub struct TextlineOriCandidate {
 
 pub struct PpocrTextlineOrientationClassifier {
     session: MnnSession,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PpocrClassifierSpec {
+    pub kind: ScriptClassifierKind,
+    pub model_path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PpocrInkSpec {
+    pub kind: InkKind,
+    pub model_path: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -502,19 +594,19 @@ pub struct PpocrEngine {
 impl PpocrEngine {
     pub fn load(
         det_path: &Path,
-        classifier_path: Option<&Path>,
+        classifier: Option<&PpocrClassifierSpec>,
         textline_orientation_path: Option<&Path>,
         recognizer_specs: Vec<PpocrRecognizerSpec>,
         inference_threads: NonZeroUsize,
-        ink_path: Option<&Path>,
+        ink: Option<&PpocrInkSpec>,
     ) -> Result<Self, TranslatorError> {
         let pinned = Threading::Pinned(inference_threads);
         // Det is one big graph and benefits from intra-session threading. Rec models are loaded
         // lazily per script so auto mode can route strips to multiple scripts without
         // constructing every recognizer up front.
         let detector = PpocrDetector::load(det_path, pinned)?;
-        let classifier = classifier_path
-            .map(|path| PpocrScriptClassifier::load(path, pinned))
+        let classifier = classifier
+            .map(|spec| PpocrScriptClassifier::load(spec, pinned))
             .transpose()?;
         let textline_orientation = textline_orientation_path
             .map(|path| PpocrTextlineOrientationClassifier::load(path, pinned))
@@ -531,7 +623,7 @@ impl PpocrEngine {
                 )
             })
             .collect();
-        let ink = ink_path.map(PpocrInkModel::load).transpose()?;
+        let ink = ink.map(PpocrInkModel::load).transpose()?;
         Ok(Self {
             detector,
             classifier,
@@ -698,48 +790,40 @@ impl PpocrEngine {
                     .expect("ink session poisoned")
                     .run(&input, &[nb, 3, h as usize, bw as usize]);
                 let Ok((o, _)) = run else { return Vec::new() };
-                if o.len() < nb * plane {
-                    return Vec::new();
-                }
-                // Output is [nb, chans, h, bw]: chans=1 legacy matte-only, 2 = +bold (ch1),
-                // 3 = +rule (ch2, under/strike/over); a colour-head model appends 6 more
-                // (F rgb + B rgb), so 8 = matte+bold+colour and 9 = matte+bold+rule+colour.
-                // Each strip's planes are contiguous, so a strip's ch0 starts at
-                // slot*chans*plane and chan c at +c*plane.
-                let chans = o.len() / (nb * plane);
-                let has_rule = chans == 3 || chans == 9;
-                let has_color = chans >= 8;
+                assert_eq!(
+                    o.len(),
+                    nb * ink.planes.count * plane,
+                    "the ink model does not have the outputs of its kind"
+                );
+                // Output is [nb, planes, h, bw]. Each strip's planes are contiguous, so a
+                // strip's ch0 starts at slot*count*plane and chan c at +c*plane.
+                let planes = ink.planes;
                 idxs.iter()
                     .enumerate()
                     .filter_map(|(slot, &j)| {
                         let (box_idx, tw) = (prepared[j].0, prepared[j].1.width());
-                        let sbase = slot * chans * plane;
+                        let sbase = slot * planes.count * plane;
                         let mut matte = vec![0u8; (h * tw) as usize];
-                        let mut bold = (chans >= 2).then(|| vec![0u8; (h * tw) as usize]);
-                        let mut rule = has_rule.then(|| vec![0u8; (h * tw) as usize]);
-                        let mut fg = has_color.then(|| vec![0u8; (h * tw * 3) as usize]);
-                        let mut bg = has_color.then(|| vec![0u8; (h * tw * 3) as usize]);
-                        let f0 = (chans - 6) * plane;
+                        let mut bold = planes.bold.map(|c| (c, vec![0u8; (h * tw) as usize]));
+                        let mut rule = planes.rule.map(|c| (c, vec![0u8; (h * tw) as usize]));
+                        let mut color = planes.color.map(|c| {
+                            let rgb = vec![0u8; (h * tw * 3) as usize];
+                            (c, rgb.clone(), rgb)
+                        });
                         for y in 0..h {
                             for x in 0..tw {
                                 let i = (y * bw + x) as usize;
                                 let o_i = (y * tw + x) as usize;
                                 matte[o_i] = sigmoid_u8(o[sbase + i]);
-                                if let Some(b) = bold.as_mut() {
-                                    b[o_i] = sigmoid_u8(o[sbase + plane + i]);
+                                for (ch, values) in bold.iter_mut().chain(rule.iter_mut()) {
+                                    values[o_i] = sigmoid_u8(o[sbase + *ch * plane + i]);
                                 }
-                                if let Some(r) = rule.as_mut() {
-                                    r[o_i] = sigmoid_u8(o[sbase + 2 * plane + i]);
-                                }
-                                if let Some(f) = fg.as_mut() {
+                                if let Some((ch, f, b)) = color.as_mut() {
                                     for c in 0..3 {
-                                        f[o_i * 3 + c] = sigmoid_u8(o[sbase + f0 + c * plane + i]);
-                                    }
-                                }
-                                if let Some(bgb) = bg.as_mut() {
-                                    for c in 0..3 {
-                                        bgb[o_i * 3 + c] =
-                                            sigmoid_u8(o[sbase + f0 + (3 + c) * plane + i]);
+                                        f[o_i * 3 + c] =
+                                            sigmoid_u8(o[sbase + (*ch + c) * plane + i]);
+                                        b[o_i * 3 + c] =
+                                            sigmoid_u8(o[sbase + (*ch + 3 + c) * plane + i]);
                                     }
                                 }
                             }
@@ -754,7 +838,7 @@ impl PpocrEngine {
                         // flat F under blur/texture), and min()-ing them washed out glyph cores.
                         // Where F≈B the projection is numerically meaningless; matte stands.
                         let mut color_alpha = None;
-                        if let (Some(f), Some(bgc)) = (fg.as_ref(), bg.as_ref()) {
+                        if let Some((_, f, bgc)) = color.as_ref() {
                             const MIN_FB_DIST2: i32 = 32 * 32;
                             const RESOLVE_KILL: u8 = 102;
                             let src = prepared[j].1;
@@ -785,8 +869,9 @@ impl PpocrEngine {
                             color_alpha = Some(ca);
                         }
                         let matte = GrayImage::from_raw(tw, h, matte)?;
-                        let bold = bold.and_then(|b| GrayImage::from_raw(tw, h, b));
-                        let rule = rule.and_then(|r| GrayImage::from_raw(tw, h, r));
+                        let bold = bold.and_then(|(_, b)| GrayImage::from_raw(tw, h, b));
+                        let rule = rule.and_then(|(_, r)| GrayImage::from_raw(tw, h, r));
+                        let (fg, bg) = color.map(|(_, f, b)| (f, b)).unzip();
                         let fg = fg.and_then(|f| RgbImage::from_raw(tw, h, f));
                         let bg = bg.and_then(|b| RgbImage::from_raw(tw, h, b));
                         let color_alpha = color_alpha.and_then(|c| GrayImage::from_raw(tw, h, c));
@@ -1027,7 +1112,7 @@ impl PpocrEngine {
         image: &DynamicImage,
         boxes: &[translator_core::ocr::DetectedTextBox],
         canonical_quadrant: Option<translator_core::coords::Quadrant>,
-    ) -> Result<Vec<Option<PpocrScriptPrediction>>, TranslatorError> {
+    ) -> Result<PpocrScriptPredictions, TranslatorError> {
         let Some(classifier) = &self.classifier else {
             return Err(TranslatorError::new(
                 TranslatorErrorKind::MissingAsset,
@@ -1035,6 +1120,12 @@ impl PpocrEngine {
             ));
         };
         let crops = crop_text_strips(image, boxes, canonical_quadrant, self.detector.pool_comp()).0;
+        let session = match classifier {
+            PpocrScriptClassifier::Pulc(session) => session,
+            PpocrScriptClassifier::Slices(model) => {
+                return Ok(PpocrScriptPredictions::Slices(model.classify_many(&crops)?));
+            }
+        };
         let image_area = (image.width() as f32) * (image.height() as f32);
         let mut predictions = vec![None; boxes.len()];
         let mut eligible_crops = Vec::new();
@@ -1046,20 +1137,19 @@ impl PpocrEngine {
             } else {
                 let area = box_.rect.width().saturating_mul(box_.rect.height());
                 log::debug!(
-                    "ppocr pulc strip={} skipped small det_score={:.3} width={} height={} area={} area_ratio={:.6} min_area_ratio={:.6} crop={}x{}",
+                    "ppocr script strip={} skipped small det_score={:.3} width={} height={} area={} area_ratio={:.6} crop={}x{}",
                     idx,
                     box_.score,
                     box_.rect.width(),
                     box_.rect.height(),
                     area,
                     area as f32 / image_area.max(1.0),
-                    PULC_MIN_IMAGE_AREA_RATIO,
                     crop.width(),
                     crop.height(),
                 );
             }
         }
-        let classified = classifier.classify_many(&eligible_crops)?;
+        let classified = classify_with_pulc(session, &eligible_crops)?;
         for (idx, candidate) in eligible_indices.into_iter().zip(classified.into_iter()) {
             let box_ = &boxes[idx];
             let crop = &crops[idx];
@@ -1067,7 +1157,7 @@ impl PpocrEngine {
             let area_ratio = area as f32 / image_area.max(1.0);
             let Some(candidate) = candidate else {
                 log::debug!(
-                    "ppocr pulc strip={} no_candidate det_score={:.3} width={} height={} area={} area_ratio={:.6} crop={}x{}",
+                    "ppocr script strip={} no_candidate det_score={:.3} width={} height={} area={} area_ratio={:.6} crop={}x{}",
                     idx,
                     box_.score,
                     box_.rect.width(),
@@ -1081,7 +1171,7 @@ impl PpocrEngine {
             };
             if candidate.score >= PULC_MIN_SCORE {
                 log::debug!(
-                    "ppocr pulc strip={} script={} score={:.3} det_score={:.3} width={} height={} area={} area_ratio={:.6} crop={}x{}",
+                    "ppocr script strip={} script={} score={:.3} det_score={:.3} width={} height={} area={} area_ratio={:.6} crop={}x{}",
                     idx,
                     candidate.class.name(),
                     candidate.score,
@@ -1099,7 +1189,7 @@ impl PpocrEngine {
                 });
             } else {
                 log::debug!(
-                    "ppocr pulc strip={} script={} score={:.3} below_threshold={:.2} det_score={:.3} width={} height={} area={} area_ratio={:.6} crop={}x{}",
+                    "ppocr script strip={} script={} score={:.3} below_threshold={:.2} det_score={:.3} width={} height={} area={} area_ratio={:.6} crop={}x{}",
                     idx,
                     candidate.class.name(),
                     candidate.score,
@@ -1114,7 +1204,7 @@ impl PpocrEngine {
                 );
             }
         }
-        Ok(predictions)
+        Ok(PpocrScriptPredictions::Pulc(predictions))
     }
 
     /// Recognize text in caller-supplied boxes. `scripts` selects the recognizer pack
@@ -2022,38 +2112,40 @@ impl PpocrDetector {
 }
 
 impl PpocrScriptClassifier {
-    fn load(model_path: &Path, threading: Threading) -> Result<Self, TranslatorError> {
-        let session = MnnSession::load(model_path, threading)?;
-        Ok(Self { session })
+    fn load(spec: &PpocrClassifierSpec, threading: Threading) -> Result<Self, TranslatorError> {
+        let session = MnnSession::load(&spec.model_path, threading)?;
+        Ok(match spec.kind {
+            ScriptClassifierKind::Pulc => Self::Pulc(session),
+            ScriptClassifierKind::Slices => Self::Slices(ScriptSliceModel::new(session)),
+        })
     }
+}
 
-    fn classify_many(
-        &self,
-        crops: &[DynamicImage],
-    ) -> Result<Vec<Option<PpocrScriptCandidate>>, TranslatorError> {
-        if crops.is_empty() {
-            return Ok(Vec::new());
-        }
-        let input = preprocess_for_pulc(crops);
-        let (out, out_shape) = self.session.run(
-            &input,
-            &[crops.len(), 3, PULC_HEIGHT as usize, PULC_WIDTH as usize],
-        )?;
-        if out_shape.len() != 2 || out_shape[0] != crops.len() || out_shape[1] != PULC_CLASSES.len()
-        {
-            return Err(TranslatorError::new(
-                TranslatorErrorKind::Internal,
-                format!(
-                    "ppocr script classifier output shape unexpected: {:?}",
-                    out_shape
-                ),
-            ));
-        }
-        Ok(out
-            .chunks_exact(PULC_CLASSES.len())
-            .map(top_pulc_candidate)
-            .collect())
+fn classify_with_pulc(
+    session: &MnnSession,
+    crops: &[DynamicImage],
+) -> Result<Vec<Option<PpocrScriptCandidate>>, TranslatorError> {
+    if crops.is_empty() {
+        return Ok(Vec::new());
     }
+    let input = preprocess_for_pulc(crops);
+    let (out, out_shape) = session.run(
+        &input,
+        &[crops.len(), 3, PULC_HEIGHT as usize, PULC_WIDTH as usize],
+    )?;
+    if out_shape.len() != 2 || out_shape[0] != crops.len() || out_shape[1] != PULC_CLASSES.len() {
+        return Err(TranslatorError::new(
+            TranslatorErrorKind::Internal,
+            format!(
+                "ppocr script classifier output shape unexpected: {:?}",
+                out_shape
+            ),
+        ));
+    }
+    Ok(out
+        .chunks_exact(PULC_CLASSES.len())
+        .map(top_pulc_candidate)
+        .collect())
 }
 
 impl PpocrTextlineOrientationClassifier {

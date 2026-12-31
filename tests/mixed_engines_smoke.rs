@@ -83,7 +83,7 @@ fn catalog_json() -> String {
     };
     let slimt = |from: &str, to: &str| {
         format!(
-            r#""translate-{from}-{to}":{{"feature":"translation","from":"{from}","to":"{to}",
+            r#""translate-{from}-{to}":{{"feature":"translation","engine":"slimt","from":"{from}","to":"{to}",
                 "files":[{}]}}"#,
             files(
                 &slimt_files(&format!("{from}{to}")),
@@ -115,7 +115,7 @@ fn catalog_json() -> String {
         )
     };
     format!(
-        r#"{{"formatVersion":6,"generatedAt":0,"dictionaryVersion":1,
+        r#"{{"formatVersion":8,"generatedAt":0,"dictionaryVersion":1,
             "sources":{{"languageIndexVersion":1,"languageIndexUpdatedAt":0,
                         "dictionaryIndexVersion":1,"dictionaryIndexUpdatedAt":0}},
             "languages":{{{},{},{}}},

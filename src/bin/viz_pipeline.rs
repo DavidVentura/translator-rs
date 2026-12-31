@@ -28,6 +28,7 @@ use imageproc::geometric_transformations::{Interpolation, rotate_about_center};
 use imageproc::point::Point;
 use imageproc::rect::Rect as IpRect;
 
+use translator::catalog::InkKind;
 use translator::doc_align::{DocAligner, DocumentPoint, DocumentQuad, suggested_output_dims, warp};
 use translator::font_provider::{FontHandle, FontProvider, FontRequest};
 use translator::image_render::{RenderOptions, render_overlay};
@@ -36,6 +37,7 @@ use translator::ocr::{
     TextLine,
 };
 use translator::overlay::prepare_overlay_image;
+use translator::ppocr::PpocrInkSpec;
 use translator::ppocr::{
     PpocrEngine, PpocrProfile, PpocrRecognizerSpec, dewarp_contour_to_strip_rgb,
     dewarp_contour_to_strip_rgb_with_map,
@@ -51,7 +53,8 @@ options:
   --out <dir>          output directory (default: ./viz-out)
   --model-dir <dir>    PP-OCR model dir (default: ~/AndroidStudioProjects/bucket/ocr/1/PP-OCRv5)
   --det <path>         detection model file, overriding the model-dir picker
-  --ink <path>         ink-matte .mnn (default: ink.mnn in the model dir, if present)
+  --ink <kind>:<path>  ink .mnn, kind matte|bold|boldRule|boldRuleColor
+                       (default: the matte ink.mnn in the model dir, if present)
   --docaligner <path>  DocAligner .onnx (default: ~/AndroidStudioProjects/bucket/support/1/docaligner_lcnet050.onnx)
   --script <slug>      recognizer script: latin, cyrillic, arabic, devanagari,
                        korean, el, eslav, ta, te, th (default: latin)
@@ -197,7 +200,7 @@ struct Cli {
     out_dir: PathBuf,
     model_dir: PathBuf,
     det: Option<PathBuf>,
-    ink: Option<PathBuf>,
+    ink: Option<PpocrInkSpec>,
     docaligner: PathBuf,
     script: PpocrScript,
     font: PathBuf,
@@ -241,7 +244,7 @@ fn parse_cli() -> Result<Cli, String> {
     let mut out_dir = PathBuf::from("viz-out");
     let mut model_dir = expand_tilde("~/AndroidStudioProjects/bucket/ocr/1/PP-OCRv5");
     let mut det: Option<PathBuf> = None;
-    let mut ink: Option<PathBuf> = None;
+    let mut ink: Option<PpocrInkSpec> = None;
     let mut docaligner =
         expand_tilde("~/AndroidStudioProjects/bucket/support/1/docaligner_lcnet050.onnx");
     let mut script = PpocrScript::Latin;
@@ -267,7 +270,20 @@ fn parse_cli() -> Result<Cli, String> {
             "--out" => out_dir = PathBuf::from(next("--out")?),
             "--model-dir" => model_dir = PathBuf::from(next("--model-dir")?),
             "--det" => det = Some(PathBuf::from(next("--det")?)),
-            "--ink" => ink = Some(PathBuf::from(next("--ink")?)),
+            "--ink" => {
+                let value = next("--ink")?;
+                ink = Some(
+                    value
+                        .split_once(':')
+                        .and_then(|(kind, path)| {
+                            Some(PpocrInkSpec {
+                                kind: InkKind::from_wire(kind)?,
+                                model_path: PathBuf::from(path),
+                            })
+                        })
+                        .ok_or_else(|| format!("--ink needs <kind>:<path>, got {value}"))?,
+                );
+            }
             "--docaligner" => docaligner = PathBuf::from(next("--docaligner")?),
             "--font" => font = PathBuf::from(next("--font")?),
             "--rotate" => {
@@ -778,13 +794,17 @@ fn run(cli: Cli) -> Result<(), String> {
             spec.model_path.display()
         );
         // Optional ink model: --ink, else ink.mnn next to det.
-        let ink_path = cli.ink.clone().or_else(|| {
+        let ink = cli.ink.clone().or_else(|| {
             det.parent()
                 .map(|d| d.join("ink.mnn"))
                 .filter(|p| p.exists())
+                .map(|model_path| PpocrInkSpec {
+                    kind: InkKind::Matte,
+                    model_path,
+                })
         });
-        if let Some(p) = &ink_path {
-            println!("ink model: {}", p.display());
+        if let Some(ink) = &ink {
+            println!("ink model: {:?} {}", ink.kind, ink.model_path.display());
         }
         Some(
             PpocrEngine::load(
@@ -793,7 +813,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 None,
                 vec![spec],
                 std::num::NonZeroUsize::new(4).expect("non-zero thread count"),
-                ink_path.as_deref(),
+                ink.as_ref(),
             )
             .map_err(|e| format!("load ppocr: {e:?}"))?,
         )

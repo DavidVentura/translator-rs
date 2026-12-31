@@ -1,5 +1,5 @@
 //! Script-routing eval: for each page, route every detected line to a recognizer the way
-//! still-image auto-detect does (PULC classify → `route_ppocr_predictions`), and score the
+//! still-image auto-detect does (classify each strip → `route_ppocr_predictions`), and score the
 //! choice against what the line actually contains.
 //!
 //! A line's label comes from reading it with each non-Latin recognizer the manifest lists for its
@@ -9,11 +9,11 @@
 //!   * degraded  — a Latin line read by a non-Latin recognizer (they all read Latin, less well),
 //!   * destroyed — a non-Latin line read by a recognizer that can't read its script.
 //!
-//! The PULC classifier's unclassified-line count is reported too: those lines are routed by
+//! The classifier's unclassified-line count is reported too: those lines are routed by
 //! guesswork, so it is the number a better classifier input should drive down.
 //!
 //! The classifier is scored on its own as well: of the lines it did classify, how many it put in
-//! the script family the line needs (`pulc_right`) and how many elsewhere (`pulc_wrong`).
+//! the script family the line needs (`class_right`) and how many elsewhere (`class_wrong`).
 //!
 //! A degraded line also reports its character error rate against the Latin recognizer's reading,
 //! so "read by the wrong recognizer" and "read wrong" can be told apart. `ROUTE_EVAL_VERBOSE=1`
@@ -32,7 +32,7 @@ use translator::catalog::{FsPackInstallChecker, PpocrScript};
 use translator::coords::Quadrant;
 use translator::live_session::LiveOcrHost;
 use translator::ocr_runtime::{
-    build_still_image, detect_boxes_from_still, route_ppocr_predictions,
+    build_still_image, detect_boxes_from_still, recognizers_for_class, route_ppocr_predictions,
 };
 use translator::ppocr::{PpocrProfile, PpocrScriptClass};
 use translator::script::Script;
@@ -85,19 +85,11 @@ fn reads(recognizer: PpocrScript, script: Script) -> bool {
     }
 }
 
-/// Whether a PULC class names the recognizer family a line needs.
+/// Whether a predicted script is read by the recognizer family a line needs.
 fn class_matches(class: PpocrScriptClass, label: PpocrScript) -> bool {
-    match class {
-        PpocrScriptClass::Latin => label == PpocrScript::Latin,
-        PpocrScriptClass::Cyrillic => same_family(label, PpocrScript::Eslav),
-        PpocrScriptClass::Arabic => label == PpocrScript::Arabic,
-        PpocrScriptClass::Devanagari => label == PpocrScript::Devanagari,
-        PpocrScriptClass::Chinese | PpocrScriptClass::Japanese => label == PpocrScript::Cj,
-        PpocrScriptClass::Korean => label == PpocrScript::Korean,
-        PpocrScriptClass::Tamil => label == PpocrScript::Ta,
-        PpocrScriptClass::Telugu => label == PpocrScript::Te,
-        PpocrScriptClass::Kannada => label == PpocrScript::Indic,
-    }
+    recognizers_for_class(class)
+        .iter()
+        .any(|&script| same_family(script, label))
 }
 
 fn same_family(a: PpocrScript, b: PpocrScript) -> bool {
@@ -113,10 +105,10 @@ struct Tally {
     /// Edit distance and reference length summed over degraded lines.
     degraded_edits: usize,
     degraded_chars: usize,
-    /// Lines PULC gave no confident class, which routing then has to guess.
+    /// Lines the classifier gave no confident class, which routing then has to guess.
     unclassified: usize,
-    pulc_right: usize,
-    pulc_wrong: usize,
+    class_right: usize,
+    class_wrong: usize,
 }
 
 impl Tally {
@@ -127,8 +119,8 @@ impl Tally {
         self.degraded_edits += other.degraded_edits;
         self.degraded_chars += other.degraded_chars;
         self.unclassified += other.unclassified;
-        self.pulc_right += other.pulc_right;
-        self.pulc_wrong += other.pulc_wrong;
+        self.class_right += other.class_right;
+        self.class_wrong += other.class_wrong;
     }
 
     fn degraded_cer(&self) -> f32 {
@@ -213,6 +205,7 @@ fn main() {
                 .classify_text_boxes_image(&still.rgb, &boxes, Some(Quadrant::R0))
                 .expect("classify");
             let routed = route_ppocr_predictions(&ppocr, &predictions, &boxes).expect("route");
+            let predictions = predictions.confident();
 
             let readings: Vec<(PpocrScript, Vec<String>)> = page_scripts
                 .iter()
@@ -276,8 +269,8 @@ fn main() {
                     .map(|p| p.class.name())
                     .unwrap_or("-");
                 match &predictions[i] {
-                    Some(p) if class_matches(p.class, label) => tally.pulc_right += 1,
-                    Some(_) => tally.pulc_wrong += 1,
+                    Some(p) if class_matches(p.class, label) => tally.class_right += 1,
+                    Some(_) => tally.class_wrong += 1,
                     None => {}
                 }
                 let aspect = boxes[i].rect.width() as f32 / boxes[i].rect.height().max(1) as f32;
@@ -290,7 +283,7 @@ fn main() {
                     tally.correct += 1;
                     if verbose {
                         failures.push(format!(
-                            "  ok        pulc={class:9}aspect={aspect:4.1} routed={:8} {:?}",
+                            "  ok        class={class:16} aspect={aspect:4.1} routed={:8} {:?}",
                             route.as_slug(),
                             routed_texts[i]
                         ));
@@ -302,26 +295,26 @@ fn main() {
                     tally.degraded_edits += edits;
                     tally.degraded_chars += reference.chars().count();
                     failures.push(format!(
-                        "  degraded  pulc={class:9}aspect={aspect:4.1} routed={:8} edits={edits:2} {:?} (latin: {reference:?})",
+                        "  degraded  class={class:16} aspect={aspect:4.1} routed={:8} edits={edits:2} {:?} (latin: {reference:?})",
                         route.as_slug(),
                         routed_texts[i]
                     ));
                 } else {
                     tally.destroyed += 1;
                     failures.push(format!(
-                        "  DESTROYED pulc={class:9}aspect={aspect:4.1} routed={:8} needs={:8} {text:?}",
+                        "  DESTROYED class={class:16} aspect={aspect:4.1} routed={:8} needs={:8} {text:?}",
                         route.as_slug(),
                         label.as_slug()
                     ));
                 }
             }
             println!(
-                "{:28} lines={:3} unclassified={:3} pulc_right={:3} pulc_wrong={:3} correct={:3} degraded={:3} (cer {:.3}) destroyed={:3}",
+                "{:28} lines={:3} unclassified={:3} class_right={:3} class_wrong={:3} correct={:3} degraded={:3} (cer {:.3}) destroyed={:3}",
                 image_path.file_name().unwrap().to_string_lossy(),
                 routed.len(),
                 tally.unclassified,
-                tally.pulc_right,
-                tally.pulc_wrong,
+                tally.class_right,
+                tally.class_wrong,
                 tally.correct,
                 tally.degraded,
                 tally.degraded_cer(),
@@ -334,10 +327,10 @@ fn main() {
         }
     }
     println!(
-        "TOTAL unclassified={} pulc_right={} pulc_wrong={} correct={} degraded={} (cer {:.3}) destroyed={}",
+        "TOTAL unclassified={} class_right={} class_wrong={} correct={} degraded={} (cer {:.3}) destroyed={}",
         total.unclassified,
-        total.pulc_right,
-        total.pulc_wrong,
+        total.class_right,
+        total.class_wrong,
         total.correct,
         total.degraded,
         total.degraded_cer(),
