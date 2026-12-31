@@ -12,9 +12,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use translator::PpocrScript;
+use translator::ocr_runtime::{build_still_image, detect_boxes_from_still};
 use translator::ppocr::{
     PpocrEngine, PpocrProfile, PpocrRecognizerSpec, dewarp_contour_to_strip_rgb,
 };
+
+// The app's default `maxImageSize`: text is found on a downscaled copy and read from the
+// full photo, so detecting at full size would score strips the app never makes.
+const APP_MAX_IMAGE_SIZE: u32 = 1400;
 
 fn contour_points(c: &[f32]) -> Vec<(f32, f32)> {
     c.chunks_exact(2).map(|p| (p[0], p[1])).collect()
@@ -22,9 +27,11 @@ fn contour_points(c: &[f32]) -> Vec<(f32, f32)> {
 
 fn script_from_slug(s: &str) -> Option<PpocrScript> {
     Some(match s {
+        "armenian" => PpocrScript::Armenian,
         "georgian" => PpocrScript::Georgian,
         "hebrew" => PpocrScript::Hebrew,
         "indic" => PpocrScript::Indic,
+        "indic2" => PpocrScript::Indic2,
         "latin" => PpocrScript::Latin,
         "arabic" => PpocrScript::Arabic,
         "cyrillic" => PpocrScript::Cyrillic,
@@ -75,8 +82,10 @@ fn main() {
     for img_path in images {
         let image = image::open(img_path).unwrap_or_else(|e| panic!("open {img_path}: {e}"));
         let rgb = image.to_rgb8();
-        let mut boxes = engine
-            .detect_only_image(&image, PpocrProfile::Still)
+        let (width, height) = rgb.dimensions();
+        let still = build_still_image(image.to_rgba8().as_raw(), width, height, APP_MAX_IMAGE_SIZE)
+            .unwrap_or_else(|e| panic!("still image: {e:?}"));
+        let mut boxes = detect_boxes_from_still(&engine, &still, width, height)
             .unwrap_or_else(|e| panic!("detect: {e:?}"));
         // reading order: top-to-bottom, then left-to-right
         boxes.sort_by(|x, y| (x.rect.top, x.rect.left).cmp(&(y.rect.top, y.rect.left)));

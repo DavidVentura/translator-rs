@@ -42,6 +42,7 @@ const MIN_SCRIPT_LETTERS: usize = 2;
 
 const RECOGNIZER_SCRIPTS: &[PpocrScript] = &[
     PpocrScript::Arabic,
+    PpocrScript::Armenian,
     PpocrScript::Cj,
     PpocrScript::Cyrillic,
     PpocrScript::Devanagari,
@@ -50,6 +51,7 @@ const RECOGNIZER_SCRIPTS: &[PpocrScript] = &[
     PpocrScript::Georgian,
     PpocrScript::Hebrew,
     PpocrScript::Indic,
+    PpocrScript::Indic2,
     PpocrScript::Korean,
     PpocrScript::Latin,
     PpocrScript::Ta,
@@ -62,6 +64,7 @@ fn reads(recognizer: PpocrScript, script: Script) -> bool {
     match recognizer {
         PpocrScript::Cyrillic | PpocrScript::Eslav => script == Script::Cyrillic,
         PpocrScript::Arabic => script == Script::Arabic,
+        PpocrScript::Armenian => script == Script::Armenian,
         PpocrScript::Devanagari => script == Script::Devanagari,
         PpocrScript::Cj => matches!(script, Script::Han | Script::Hiragana | Script::Katakana),
         PpocrScript::El => script == Script::Greek,
@@ -75,6 +78,9 @@ fn reads(recognizer: PpocrScript, script: Script) -> bool {
             script,
             Script::Bengali | Script::Gujarati | Script::Kannada | Script::Malayalam
         ),
+        PpocrScript::Indic2 => {
+            matches!(script, Script::Gurmukhi | Script::Oriya | Script::Sinhala)
+        }
         PpocrScript::Latin => false,
     }
 }

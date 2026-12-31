@@ -1,80 +1,116 @@
-"""Build a clean training corpus from Leipzig Corpora Collection sentence files.
+"""Download a script's corpus and keep the lines written in its characters.
 
-Script-agnostic: downloads the named Leipzig corpora, strips the leading `id\\t`,
-NFC-normalizes, maps typographic punctuation to ASCII, drops lines shorter than 2
-words or containing any character outside the target charset (imported from a
-generator module), dedups, and writes one sentence per line.
+  python prep_corpus.py georgian --out data/georgian_corpus.txt
 
-  # Indic (merged): Bengali/Gujarati/Kannada/Malayalam wiki + Bengali news
-  python prep_corpus.py --charset-from gen_indic --download --out data/indic_corpus.txt \
-      --names ben_wikipedia_2021_100K,guj_wikipedia_2021_100K,kan_wikipedia_2021_100K,mal_wikipedia_2021_100K,ben_newscrawl_2017_100K
-
-  # Hebrew
-  python prep_corpus.py --charset-from gen_hebrew --download --out data/hebrew_corpus.txt \
-      --names heb_wikipedia_2021_100K,heb_news_2020_100K --strip-marks 0591-05C7
+Sources are named in the script definition. Leipzig files are already split into sentences.
+Wikipedia dumps are for scripts Leipzig does not cover, or when it is down.
 """
 
 import argparse
-import importlib
+import bz2
+import html
 import os
 import re
 import tarfile
-import unicodedata
 import urllib.request
-from glob import glob
+from collections.abc import Iterator
 
-BASE = "https://downloads.wortschatz-leipzig.de/corpora/"
-TRANSLATE = str.maketrans({
-    "“": '"', "”": '"', "„": '"', "″": '"', "‘": "'", "’": "'", "′": "'",
-    "–": "-", "—": "-", "−": "-", " ": " ", "‎": "", "‏": "", "…": "...",
-})
+import script as scripts
+
+LEIPZIG = "https://downloads.wortschatz-leipzig.de/corpora/{}.tar.gz"
+WIKI = "https://dumps.wikimedia.org/{0}wiki/latest/{0}wiki-latest-pages-articles.xml.bz2"
+
+# Enough text for a corpus without reading all of a large Wikipedia.
+WIKI_LINES = 400_000
+
+_BLOCKS = re.compile(r"<!--.*?-->|<ref[^>/]*/>|<ref.*?</ref>|<(math|gallery|code|timeline|table|syntaxhighlight).*?</\1>", re.S)
+_TEMPLATE = re.compile(r"\{\{[^{}]*\}\}|\{\|[^{}]*\|\}", re.S)
+_LINK = re.compile(r"\[\[(?:[^\[\]|]*\|)?([^\[\]|]*)\]\]")
+_MEDIA = re.compile(r"\[\[[^\[\]|:]+:[^\[\]]*\]\]")
+_URL = re.compile(r"\[?https?://[^\s\]]*([^\]\n]*)\]?")
+
+
+def fetch(url: str, path: str) -> None:
+    if not os.path.exists(path):
+        print(f"downloading {url}", flush=True)
+        with urllib.request.urlopen(url, timeout=60) as src, open(path + ".part", "wb") as dst:
+            while chunk := src.read(1 << 20):
+                dst.write(chunk)
+        os.rename(path + ".part", path)
+
+
+def leipzig(name: str, work: str) -> Iterator[str]:
+    path = os.path.join(work, name + ".tar.gz")
+    fetch(LEIPZIG.format(name), path)
+    with tarfile.open(path) as tar:
+        for member in tar:
+            if member.name.endswith("-sentences.txt"):
+                for line in tar.extractfile(member):
+                    yield line.decode("utf-8").rstrip("\n").split("\t", 1)[-1]
+
+
+def wikitext_to_lines(text: str) -> Iterator[str]:
+    text = _BLOCKS.sub(" ", html.unescape(text))
+    for pattern in (_TEMPLATE, _LINK):  # innermost first
+        while True:
+            shorter = pattern.sub("" if pattern is _TEMPLATE else r"\1", _MEDIA.sub("", text))
+            if shorter == text:
+                break
+            text = shorter
+    text = re.sub(r"<[^>]*>|'{2,}|__\w+__", "", _URL.sub(r"\1", text))
+    for line in text.split("\n"):
+        if not line.startswith(("=", "|", "!", "{", "}")):
+            yield line.lstrip("*#:; ")
+
+
+def wiki(language: str, work: str, sentence_end: str) -> Iterator[str]:
+    path = os.path.join(work, f"{language}wiki.xml.bz2")
+    fetch(WIKI.format(language), path)
+    split = re.compile(rf"(?<=[.!?{re.escape(sentence_end)}])\s+")
+    page: list[str] | None = None
+    with bz2.open(path, "rt", encoding="utf-8") as dump:
+        for line in dump:
+            if "<text" in line:
+                page = []
+                line = line[line.index("<text"):].split(">", 1)[1]
+            if page is None:
+                continue
+            page.append(line.split("</text>")[0])
+            if "</text>" in line:
+                # Twice, because the dump escapes the escapes already in the wikitext.
+                for paragraph in wikitext_to_lines(html.unescape("".join(page))):
+                    yield from split.split(paragraph)
+                page = None
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("script")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--names", required=True, help="comma-separated Leipzig corpus names")
-    ap.add_argument("--charset-from", required=True, help="module exposing candidate_charset() (gen_indic / gen_hebrew)")
-    ap.add_argument("--work-dir", default="/tmp/leipzig")
-    ap.add_argument("--download", action="store_true")
-    ap.add_argument("--strip-marks", default="", help="hex codepoint range to delete, e.g. 0591-05C7 (Hebrew niqqud)")
+    ap.add_argument("--corpus", nargs="+", help="use these sources instead of the script's own")
+    ap.add_argument("--work-dir", default="/tmp/rec_corpora")
     args = ap.parse_args()
 
-    allowed = set(importlib.import_module(args.charset_from).candidate_charset())
-    marks = None
-    if args.strip_marks:
-        lo, hi = (int(x, 16) for x in args.strip_marks.split("-"))
-        marks = re.compile(f"[{chr(lo)}-{chr(hi)}]")
-
-    def clean(line):
-        s = unicodedata.normalize("NFC", line.split("\t", 1)[-1].strip())
-        s = s.replace("‌", "").replace("‍", "")  # drop ZWNJ/ZWJ (invisible)
-        if marks:
-            s = marks.sub("", s)
-        s = re.sub(r"\s+", " ", s.translate(TRANSLATE)).strip().strip('"').strip()
-        if len(s.split()) < 2 or any(c not in allowed for c in s):
-            return None
-        return s
-
+    script = scripts.load(args.script)
     os.makedirs(args.work_dir, exist_ok=True)
-    for name in args.names.split(","):
-        tar = os.path.join(args.work_dir, name + ".tar.gz")
-        if args.download and not os.path.exists(tar):
-            print(f"downloading {name} ...", flush=True)
-            urllib.request.urlretrieve(BASE + name + ".tar.gz", tar)
-        if os.path.exists(tar):
-            with tarfile.open(tar) as t:
-                t.extractall(args.work_dir)
-
-    seen, out = set(), []
-    for fp in sorted(glob(os.path.join(args.work_dir, "**", "*-sentences.txt"), recursive=True)):
-        if not any(n in fp for n in args.names.split(",")):
-            continue
-        for line in open(fp, encoding="utf-8"):
-            s = clean(line)
-            if s and s not in seen:
-                seen.add(s)
-                out.append(s)
+    out: dict[str, None] = {}
+    for source in args.corpus or script.corpus:
+        kind, name = source.split(":", 1)
+        lines = {"leipzig": leipzig, "wiki": wiki}[kind](
+            name, args.work_dir, *((script.sentence_end,) if kind == "wiki" else ())
+        )
+        before, read = len(out), 0
+        for line in lines:
+            read += 1
+            cleaned = script.clean(line)
+            # A line without the script's own letters is left over from markup or a citation.
+            if cleaned and (kind == "leipzig" or any(m.owns(c) for c in cleaned for m in script.members)):
+                out[cleaned] = None
+            if kind == "wiki" and len(out) - before >= WIKI_LINES:
+                break
+        print(f"{source}: kept {len(out) - before} of {read} lines")
+        if len(out) == before:
+            raise SystemExit(f"{source}: nothing usable")
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
         f.write("\n".join(out) + "\n")

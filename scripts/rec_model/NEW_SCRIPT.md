@@ -5,6 +5,21 @@ model (Bengali + Gujarati + Kannada + Malayalam), and Georgian are the worked
 examples; the per-round history lives in `train_paddle_rec.md`, the quality
 diagnosis in `IMPROVEMENTS.md`, and the current Georgian plan in `GEORGIAN.md`.
 
+A script is one file of data, `script_defs/<name>.py`. The text generation, symbol
+placement, corpus cleaning, fonts, training config and box setup are shared, in `script.py`
+and the tools next to it. `script_defs/armenian.py` is a plain example, `georgian.py` and
+`hebrew.py` use the optional hooks.
+
+```sh
+python fetch_fonts.py <script> --out ~/.local/share/fonts/google   # §E
+python prep_corpus.py <script> --out data/<script>_corpus.txt      # §D
+python build_corpus.py <script> --raw data/<script>_corpus.txt \
+    --out-corpus data/<script>_corpus.bal.txt --out-keys paddle/<script>_latin_dict.txt
+python gen.py <script> --corpus ... --dict ... --check             # can every line be drawn?
+python gen.py <script> --corpus ... --dict ... --inspect --n 32 --out /tmp/insp
+bash setup.sh <script>                                             # on the GPU box, does all of it
+```
+
 This is ordered as the decision sequence you actually walk. Each learning is
 attached to the decision it bears on, so the section you are standing in tells
 you what was already tried.
@@ -52,7 +67,7 @@ against a CJK model's ~6000, and PP-OCRv6 small ships 50 languages in one
 recognizer. Class count has never been the thing that broke a round here.
 
 The balance stage is the real cost of merging. `build_corpus.py` equalizes line
-counts across `line_script()` buckets so a corpus-heavy script does not dominate,
+counts across a merged script's members so a corpus-heavy script does not dominate,
 which means adding a corpus-poor script to a merged model truncates every
 incumbent script down to the newcomer's size. `IMPROVEMENTS.md` records this as
 one of the three roots of the Malayalam floor: script-balancing halved Bengali
@@ -90,9 +105,9 @@ downstream pass. Georgian and Latin sit here.
 order they appear on the strip and cannot learn a whole-line reversal from
 logical-order labels. The settled convention:
 
-- Train on **visual-order labels**. `gen_hebrew.py` runs `python-bidi`'s
+- Train on **visual-order labels**. Set `rtl=True`: `script.py` runs `python-bidi`'s
   `get_display()` over the logical string and renders that string with
-  `Spec.reorder=False`, which pins HarfBuzz to `direction = "ltr"` so it applies
+  `reorder=False`, which pins HarfBuzz to `direction = "ltr"` so it applies
   no further reordering. The model then trains exactly like an LTR script.
 - Recover logical order **downstream in Rust**, gated by
   `PpocrScript::is_rtl()`. `reverse_visual_to_logical()` in `ppocr.rs` groups
@@ -118,8 +133,8 @@ storing it after the consonant in Unicode. This looks like the RTL problem and
 resolves the opposite way.
 
 The reorder is **local to a syllable cluster** and stays inside the CNN
-receptive field, so the model can absorb it. `gen_indic.py` therefore trains on
-**logical-order labels** with `Spec.reorder=True`, letting HarfBuzz produce the
+receptive field, so the model can absorb it. `script_defs/indic.py` therefore trains on
+**logical-order labels** with `reorder=True`, letting HarfBuzz produce the
 visual layout, and does no downstream reordering at inference. HarfBuzz keeps
 clusters in logical order, which is what makes the label well-defined.
 
@@ -149,7 +164,7 @@ display form. A corpus-only model is blind to half the script.
   contexts.** Python's `str.upper()` maps Mkhedruli to Mtavruli and round-trips
   cleanly. Uppercasing a fraction of real corpus lines and words gives the
   display form in genuine contexts, which is what §D's tail-coverage rule
-  demands. Do not lean on `synth_tail` for it.
+  demands. This is the `caps` field.
 - **Keep both ranges as separate CTC classes.** The label is what is on the
   page. Latin keeps `a` and `A` as distinct classes for the same reason, and
   collapsing loses case information the overlay may want for style matching.
@@ -165,11 +180,11 @@ display form. A corpus-only model is blind to half the script.
 
 ZWJ and ZWNJ (`U+200C` / `U+200D`) steer conjunct formation and render nothing.
 A model cannot predict them from pixels, so they are stripped from both text and
-labels and the canonical output form is accepted. `gen_indic.py` carries a `ZW`
-translate table for this, and `prep_corpus.py` strips them during cleaning.
+labels and the canonical output form is accepted. `script.FOLD` deletes them from every
+corpus.
 
-Combining marks that are optional in real print get stripped at prep with
-`--strip-marks`. Hebrew niqqud (`0591-05C7`) is the example. The Hebrew model
+Combining marks that are optional in real print go in the script's `strip`. Hebrew niqqud
+is the example. Its range also holds the maqaf (`U+05BE`), which has to stay. The Hebrew model
 still recovered consonants on pointed text it never trained on, so stripping
 optional marks is cheap.
 
@@ -185,8 +200,8 @@ as a rule:
 Hebrew round 1 floored rare glyphs by generating `word + glyph + word[::-1]`
 contexts. Seeding final forms mid-word taught the model that a final mem can sit
 word-internally, which corrupted the ס/ם (samekh / final-mem) decision boundary.
-The fix that was meant to help the confusable made it worse. `gen_hebrew.py`'s
-`synth_tail` now draws its wrapping letters from non-final forms only.
+The fix that was meant to help the confusable made it worse. Letters are now only ever
+covered by real corpus words.
 
 Generalize to Arabic initial/medial/final forms and any script with positional
 allographs: exclude them from the synth pool, and get their coverage from the
@@ -204,34 +219,30 @@ before the round starts rather than treating the number as a regression.
 
 ## C. Build the charset
 
-The generator's `candidate_charset()` is the single source of truth for what the
-model could legitimately emit. Every consumer — `prep_corpus.py`'s line filter,
-`build_corpus.py`'s trim, font coverage, `keys.txt` — reads it from there.
+`Script.charset` is the single source of truth for what the model could legitimately emit.
+Every consumer — `prep_corpus.py`'s line filter, `build_corpus.py`'s trim, font coverage,
+`keys.txt` — reads it from there.
 
 Construction:
 
 ```
-candidate = (BASE | KEEP_SET | <script Unicode block range>)
+charset = (COMMON | letters | symbols | sentence_end | currency | member blocks)
             ∩ {assigned codepoints}
             ∩ {codepoints at least one discovered font renders}
 ```
 
 Both intersections matter. A raw block range is roughly a fifth unassigned holes
 and unrenderable characters, and each one becomes a dead CTC class that acts as
-a confusable sink without ever appearing in training data. `gen_indic.py` filters
-with `unicodedata.name()` for assignment and `recgen._covered()` for font
-coverage.
+a confusable sink without ever appearing in training data.
 
-**`BASE` versus `KEEP_SET`.** `BASE` is the script's letters plus Latin, digits,
-and common punctuation. `KEEP_SET` is the curated set of glyphs that are rare in
-cleaned prose but real on signs, prices, and documents — currency marks,
-brackets, script-specific punctuation, abbreviation marks. `build_corpus.py`
-keeps `BASE | KEEP_SET` unconditionally and applies the frequency trim only to
-everything else, because the trim would otherwise drop exactly the glyphs a
-camera meets most.
+**Always kept, or decided by the corpus.** `COMMON` (Latin, digits, punctuation) and the
+script's `letters`, `symbols`, `sentence_end` and `currency` are classes however rare they
+are. The frequency trim applies to the rest of the Unicode blocks. List in `symbols` what is
+rare in cleaned prose but real on signs, prices and documents, because the trim would
+otherwise drop exactly the glyphs a camera meets most.
 
-Worked examples: Hebrew keeps `₪ € $ [ ] % + & @ #` plus maqaf, geresh, and
-gershayim. Indic keeps the danda and double danda, `₹ ৳ ૱`, and brackets.
+Worked examples: Hebrew keeps `₪ € $` plus maqaf, geresh, and gershayim. Indic keeps the
+danda and double danda, `₹ ৳ ૱`, and native digits.
 
 **Archaic and liturgical letters need no hand-curation.** `build_corpus.py`'s
 trim keeps a non-curated glyph only if it appears at least `--min-count` (10)
@@ -249,52 +260,37 @@ garbage.
 
 ## D. Prepare the corpus
 
-Two scripts, run in order.
-
-```sh
-# 1. raw: download, clean, filter to the charset
-python prep_corpus.py --charset-from gen_<script> --download \
-    --out data/<script>_corpus.txt \
-    --names <leipzig names> [--strip-marks 0591-05C7]
-
-# 2. balanced + keys, emitted together
-python build_corpus.py --module gen_<script> --raw data/<script>_corpus.txt \
-    --out-corpus data/<script>_corpus.bal.txt \
-    --out-keys paddle/<script>_dict.txt
-```
-
-`prep_corpus.py` downloads the named Leipzig tarballs, strips the leading
-`id\t`, NFC-normalizes, maps typographic punctuation to ASCII, drops lines under
-two words or carrying any character outside `candidate_charset()`, and dedups.
+`prep_corpus.py` reads the sources named in the script's `corpus`: `leipzig:<name>` for
+Leipzig sentence files, `wiki:<language>` for a Wikipedia dump, which covers scripts Leipzig
+does not have and works when its server is down. It NFC-normalizes, folds typographic
+punctuation to ASCII except the marks the script keeps, drops lines under two words or with
+any character outside the charset, and dedups.
 
 `build_corpus.py` runs three stages:
 
-1. **trim** — keep `BASE | KEEP_SET | {glyphs at or above min-count}`, then drop
-   every line carrying a non-kept glyph.
-2. **balance** — equalize line counts across `line_script()` buckets. A
-   single-script generator returns one constant bucket and this is a no-op.
-3. **fill** — append `synth_tail()` lines for every kept glyph still under
-   `--floor` (300).
+1. **trim** — keep the always-kept characters and those at or above `--min-count`, then drop
+   every line carrying any other.
+2. **balance** — equalize line counts across the members of a merged script.
+3. **fill** — lift every class to `--floor` (300), or a capital to `caps.target`. Real
+   excerpts come first, then `Text.placed`.
 
 **Corpus and `keys.txt` emit from the same pass on purpose.** The corpus the
 generator reads and the class list the model trains on cannot drift apart if
 they are produced together. The committed keys file is the canonical class list
 for the bucket and the Rust side; the training box regenerates an identical one.
 
-**Leipzig naming.** ISO 639-3 prefix plus source and year:
-`heb_wikipedia_2021_100K`, `ben_newscrawl_2017_100K`, `kat_wikipedia_2021_100K`.
-Base URL is `https://downloads.wortschatz-leipzig.de/corpora/`. Confirm the
-exact tarball names exist before scripting them into a bootstrap.
+**Leipzig naming.** ISO 639-3 prefix plus source and year: `heb_wikipedia_2021_100K`,
+`ben_newscrawl_2017_100K`. Confirm the exact tarball names exist before listing them.
 
 ### Learnings
 
 **Prep that normalizes typographic marks to ASCII destroys real glyphs.**
 Hebrew geresh (`׳`) and gershayim (`״`) sat at zero occurrences because
-`prep_corpus.py`'s `TRANSLATE` table mapped them to ASCII apostrophe and quote.
+the prep's folding table mapped them to ASCII apostrophe and quote.
 The recognizer then dropped them on real photos, and because the NRTR head is an
 autoregressive LM over the alphabet, it actively pulled correct pixels toward a
-geresh-free decode. Audit `TRANSLATE` against the new script's charset before
-running, and keep any mark the script genuinely uses.
+geresh-free decode. A mark listed in `symbols` is never folded, so list every one the
+script genuinely uses.
 
 **Tail coverage comes from distinct real sentences.** The recognizer models
 cross-word sequence context — SVTR mixes globally across the strip and the NRTR
@@ -311,18 +307,14 @@ Being two or three times off on a word's frequency is harmless. A glyph at zero,
 or a glyph appearing in exactly one fabricated context, is not. Never repeat a
 single word to hit a count, and never place glyphs in random order.
 
-**`synth_tail` is the floor-filler of last resort.** It exists for glyphs a real
-corpus genuinely starves — native digits, danda, currency, abbreviation marks —
-and its output must be structurally plausible. Route by `unicodedata.category()`
-so a matra attaches to a consonant, a digit joins a digit run, an independent
-vowel stands as its own syllable, currency follows a number, and punctuation
-wraps a word. Respect §B.5: positionally-constrained glyphs stay out of the
-synth pool entirely.
+**`Text.placed` is the floor-filler of last resort.** It exists for glyphs a real corpus
+starves, such as native digits and currency. It uses corpus words and puts the glyph where
+the language does. A letter only ever comes in a corpus word that has it.
 
 ### Give every symbol its real syntactic slot, and refuse to guess
 
 A glyph the corpus never supplies takes **100% of its exposure** from
-`synth_tail`. Whatever position that function picks is not one example among
+`Text.placed`. Whatever position that function picks is not one example among
 many, it is the entire definition of the symbol as far as the model is
 concerned. A generic "drop it between two random words" branch therefore teaches
 a rule the language does not have.
@@ -333,14 +325,10 @@ symbol. Both were introduced by a fill rule that looked plausible.
 
 Audit it by counting, not by reading the code. For each key, count occurrences
 in the trimmed corpus and list everything under the floor — those are exactly the
-glyphs whose grammar you are about to invent. Measured on the two generators:
+glyphs whose grammar you are about to invent. The old generators taught `თვე#ყავა`, unpaired
+brackets, and in Hebrew a symbol between a word and the same word reversed.
 
-| generator | zero-corpus glyphs sent to the catch-all | what it taught |
-|---|---|---|
-| `gen_georgian` (before fix) | `#` `@` `[` `]` | `თვე#ყავა`, `უნივერსიტეტი@ქვეყანა`, unpaired brackets |
-| `gen_hebrew` (still) | `#` `@` `[` `]` `€` | `{word}{glyph}{word[::-1]}` — symbol between a word and a *reversed* word |
-
-Rules worth encoding, from `gen_georgian.py`:
+The rules, encoded once in `Text.placed`:
 
 - `%` and currency trail an amount; they never sit between two words.
 - `@` exists only inside an address; generate `user@host.tld`.
@@ -353,10 +341,9 @@ Rules worth encoding, from `gen_georgian.py`:
   parts; `+` leads a dial code.
 - A **letter** goes inside a word, not welded between two of them.
 
-Then make the gap loud: end the dispatch with a `raise`, not a generic branch. An
-unhandled symbol should stop the build and force someone to decide where it
-belongs, because the silent alternative is a confident wrong answer that only
-shows up on real photos months later.
+A symbol without a rule stops the build. Add it to the script's `place`, because the silent
+alternative is a confident wrong answer that only shows up on real photos months later. If
+the corpus has a few real uses, those are repeated instead.
 
 ---
 
@@ -417,8 +404,7 @@ renders. Synthesizing them any other way would misrepresent them. The metric
 mismatch between a script face and its Latin fallback is part of what the model
 needs to tolerate. It also buys Latin variety for free: the Latin run draws from
 the whole `discover_fonts("en")` pool rather than from the handful of faces that
-happen to cover both, provided the generator unions that pool into `Spec.fonts`
-the way `gen_indic` and `gen_georgian` do.
+happen to cover both, which `Script.fonts` always adds.
 
 Harvest good fonts anyway. Mixed-font rendering makes a line renderable; it does
 not give the script's own glyphs more than the design variety on the box.
@@ -438,11 +424,26 @@ cover a secondary or display range. Of Georgian's 109 files, 72 cover Mtavruli,
 and those 72 come from only 2 families. Measure per range before assuming the
 `fc-list :lang=` count means coverage.
 
-**Harvest Google Fonts when the distro set is thin.** `setup_indic.sh` has the
-pattern: probe each candidate TTF with FreeType for a representative codepoint
-per script and copy the matches into `/usr/share/fonts/`. Prefer a locally
-staged set scp'd from the checkout over cloning `google/fonts` on the box; the
-clone is ~2.5 GB and unreliable.
+**Harvest Google Fonts.** `fetch_fonts.py` downloads every family of the script's
+`google_fonts` subsets, and cuts variable fonts into regular, bold and black, because
+FreeType only draws a variable font's default weight. Look at which families it brings:
+half of the Armenian ones are pixel or novelty faces.
+
+**Sort the families by style** (`Fonts`: print, book, sign, other). The first three are required
+and each gets a fixed share of the lines (`STYLE_SHARES`), however many families it has. Files
+picked evenly follow what is free to download: Armenian had two files of Grqi, the slanted type
+of its books and newspapers, next to 78 Noto ones, and epoch 5 read 45% of an 1876 newspaper's
+words. With Grqi at 16% of the lines, the older spelling in the corpus and some wide letter
+spacing it read 56% at the same epoch. `family_weights` favours a family within its style.
+Look at every family before sorting it: BPG DedaEna Block draws a grid over the letters.
+`gen.py --check` lists the installed families that no style names.
+
+**List the lookalikes** (`lookalikes`, required). Both sides of a pair get extra lines of real
+words, and `run_golden.py` counts how often each is read as the other. Start from the shapes,
+then replace guesses with the swaps the photos show.
+
+**Check ligatures, not only letters.** Three Arian Serif files draw an empty box for մի and
+մն, which neither the cmap nor the `.notdef` check notices.
 
 **Seek the faces the script's real print culture uses.** Culmus for Hebrew, BPG
 for Georgian, Lohit and Samyak for Indic. Stock Noto alone under-covers
@@ -462,88 +463,32 @@ variable-word-spacing changes from it were geometry-safe and kept.
 
 ---
 
-## F. Generator module contract
+## F. The script definition
 
-A `gen_<script>.py` is a thin module over `recgen.py`. It must expose exactly
-this surface, because `build_corpus.py` imports it by name and `recgen.run_cli`
-drives it.
+The fields are documented on `Script` in `script.py`. What `script.Text` does with them:
 
-| Symbol | Consumer | Contract |
-|---|---|---|
-| `candidate_charset()` | prep, build, spec | `frozenset` of every emittable glyph (§C). Cache with `lru_cache`. |
-| `BASE` | `build_corpus` | Letters, Latin, digits, common punctuation. Kept unconditionally. |
-| `KEEP_SET` | `build_corpus` | Curated rare-but-real glyphs. Kept unconditionally. |
-| `line_script(line)` | `build_corpus` balance | Bucket key, or a constant for a single-script model. `None` means Latin/punct-only. |
-| `synth_tail(glyph, rng, kept)` | `build_corpus` fill | One plausible same-script line containing `glyph`, drawn only from `kept`. |
-| `gen_pair(rng, corpus, vocab)` | `recgen` sampling | Returns `(render_text, label)`. |
-| `_build_spec()` | `__main__` | Returns `recgen.Spec`. |
+- **25% Latin lines** (`latin_frac`), from `latin_words.txt` plus numbers, addresses and
+  model codes. The PP-OCRv6 small base already carries Latin, and a fine-tune without a
+  Latin stream forgets it. Before the shared generator only Indic really had this share.
+- **15% mixed lines** (`mixed_frac`): corpus words with a price, date or Latin word.
+- **The rest is corpus text**, from a random word on, the way a detector box crops it.
+- All words come from the corpus at their natural frequency. No word list per script.
+- `render text == label` always. For `rtl` both are the visual-order string.
 
-Entry point is `recgen.run_cli(_build_spec())`.
-
-### `Spec` fields
-
-- `name` — dataset filename prefix.
-- `fonts` — candidate font paths from `discover_fonts()`. A merged model unions
-  every member script's fonts with `discover_fonts("en")` so mixed lines can be
-  rendered (`gen_indic.py`). A single-script model can take the script's fonts
-  alone when those faces already cover Latin (`gen_hebrew.py`); confirm that
-  with `_covered()` rather than assuming it.
-- `charset` — `"".join(sorted(candidate_charset()))`, used for coverage tests.
-- `reorder` — HarfBuzz shaping mode. `False` forces `direction = "ltr"` with no
-  reordering, for a caller that already produced a visual-order string. `True`
-  uses natural per-script shaping and lets HarfBuzz reorder glyphs, for logical
-  labels. See §B.1 and §B.2.
-- `gen_pair` — the script's text generator.
-- `vocab` — filled by `run_cli` from the required `--dict` argument, so a
-  generator's random fallbacks can never synthesize an out-of-dict glyph. The
-  corpus path is already kept-only after `build_corpus.py`, so this guards the
-  random branches specifically.
-
-### `gen_pair` conventions
-
-`render_text` is fed to the shaper and `label` is written to the dataset. They
-differ only for RTL, where both are the visual-order string. Every other script
-returns the logical string twice.
-
-Budget the label with `recgen.join_to_budget(rng, words, budget)` against
-`recgen.MAX_LABEL_LEN` (25), which matches `max_text_length` in the training
+A line is cut to `recgen.MAX_LABEL_LEN` (25), which matches `max_text_length` in the training
 config. `recgen.STRIP_HEIGHT` (48) matches `REC_TARGET_HEIGHT` in
 `crates/translator-ocr/src/ppocr.rs`, so generated strips are drop-in.
 
-**Mix about 25% Latin lines.** The PP-OCRv6 small base already carries Latin and
-46 Latin-script languages, and a fine-tune without a Latin stream forgets it
-catastrophically. Mixed Latin-in-script content then works within the one model,
-which is the unified-model design the v6 paper argues for. Both `gen_hebrew.py`
-and `gen_indic.py` use `rng.random() < 0.25`.
+**Not supported yet: scripts without spaces between words** (Khmer, Lao, Burmese). Cutting,
+word picking and the two-word minimum in `Script.clean` all split on spaces.
 
-Draw corpus lines from a random word offset rather than always the line start,
-so the model sees mid-sentence fragments the way a detector box crops them.
+Backgrounds, ink colours, geometric warp, degradation and the legibility gate live in
+`recgen.py`. A new script should need none of it changed.
 
-### Everything else lives in `recgen.py`
-
-Procedural backgrounds, ink colour sampling including the low-contrast band and
-saturated banner colours, the mild geometric warp (`synth_core.warp_maps`:
-±2.5° rotation, parabolic baseline bend, small keystone), JPEG and blur and
-noise degradation, the `legible()` gate that drops strips whose degraded ink no
-longer contrasts with its background, the native-height floor of 30 px and em
-floor of 20 px, the whitespace cap, negatives, and the dataset and inspect CLI.
-A new script should need none of it changed.
-
-### CLI
-
-```sh
-# dataset shard (parallelize by --seed / --prefix)
-python gen_<script>.py --out /dev/shm/<script> --n 18000 --seed 0 --prefix w0 \
-    --corpus <script>_corpus.bal.txt --dict <script>_dict.txt
-
-# QA sheet: annotated strips, read it before launching a 300K-sample run
-python gen_<script>.py --out /tmp/insp --n 32 --inspect \
-    --corpus <script>_corpus.bal.txt --dict <script>_dict.txt
-```
-
-`--inspect` writes `inspect.png` with each strip captioned by its label. Read it
-for the new script's specific failure modes: wrong label order, dropped
-conjuncts, missing display forms, tofu that slipped the `.notdef` check.
+`gen.py --inspect` writes `inspect.png` with each strip captioned by its label. Read it
+for the new script's specific failure modes: wrong label order, dropped conjuncts, missing
+display forms, tofu that slipped the `.notdef` check. The caption of a Hebrew line that
+starts with Latin can itself be misordered; the strip is what counts.
 
 ---
 
@@ -560,10 +505,8 @@ teacher, which doubles the work; small carries the full Latin dictionary, keeps
 the `LightSVTR` neck, and is ground-truth supervised. The reasoning is in
 `train_paddle_rec.md`.
 
-Derive `paddle/<script>_finetune.yml` from `paddle/indic_finetune.yml`, changing
-`model_name`, `save_model_dir`, `character_dict_path`, and the data directories.
-Derive `setup_<script>.sh` from `setup_georgian.sh` (the most recently repaired
-one), changing the Leipzig names and the font install line.
+`paddle/finetune.yml` is the config for every script and `setup.sh <script>` fills in the
+names. Neither needs editing for a new one.
 
 ### Box bootstrap: the traps that have cost real wall-clock
 
@@ -700,9 +643,8 @@ drops from scoring.
 robust to detector box-count drift. It writes into a per-script output directory
 because `<stem>.rec.json` names collide across scripts.
 
-Wire the new script in three places:
+Wire the new script in two places, plus `FAMILIES` in `run_golden.py` if it is a merged one:
 
-- `FAMILIES` in `run_golden.py` — maps a family to its data directories.
 - The slug match arm in `src/bin/golden_eval.rs`.
 - The slug match arm in `src/bin/viz_pipeline.rs`.
 
@@ -788,7 +730,7 @@ The negatives, collected so a future round does not re-run them.
 - **Positionally-constrained glyphs never enter synthetic contexts.** Seeding
   Hebrew final forms mid-word corrupted the ס/ם boundary.
 - **Do not normalize real punctuation away in prep.** Geresh and gershayim sat
-  at zero because `TRANSLATE` mapped them to ASCII.
+  at zero because the prep mapped them to ASCII.
 - **Count font families, not files.** Nine families behind 109 Georgian files,
   two of them covering the display range.
 - **Check that the script font carries Latin and digits.** Distribution builds

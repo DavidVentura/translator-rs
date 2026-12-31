@@ -4,29 +4,26 @@ Holds everything that doesn't depend on the script: HarfBuzz shaping + FreeType
 rasterization, procedural backgrounds, camera/scan degradations, compositing,
 non-text negatives, and the PaddleOCR-format dataset/inspect CLI loop.
 
-A per-script generator (gen_hebrew.py, gen_indic.py) supplies a `Spec`:
+`script.make_spec` turns a script definition into the `Spec` used here:
 - `fonts`   : candidate font paths (from `discover_fonts`)
-- `charset` : every char the script can emit (for font coverage + keys.txt)
-- `reorder` : HarfBuzz shaping mode. False = force LTR with no reordering (caller
-              already produced a visual-order string, e.g. Hebrew via python-bidi).
+- `charset` : every char the script can emit (for font coverage)
+- `reorder` : HarfBuzz shaping mode. False = force LTR with no reordering (the text is
+              already in visual order, e.g. Hebrew via python-bidi).
               True = natural shaping, let HB reorder glyphs (Indic conjuncts +
               pre-base matras); the label stays LOGICAL order (HB keeps clusters
               logical, and the local reorder is within the CNN receptive field).
-- `gen_pair(rng, corpus) -> (render_text, label)` : the script's text generator.
-              `render_text` is fed to the shaper; `label` is written to the dataset.
-              They differ only for Hebrew (render=label=visual). For Indic both are
-              the logical string.
+- `gen_text(rng) -> str` : a line of text, both what is drawn and its label.
 
 Heights/length match the PP-OCRv6 rec config (48px, max_text_length 25).
 """
 
-import argparse
 import io
 import os
 import random
 import subprocess
 import sys
 import traceback
+import unicodedata as ud
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Callable
@@ -50,11 +47,7 @@ class Spec:
     fonts: tuple[str, ...]
     charset: str
     reorder: bool
-    gen_pair: Callable[[random.Random, list[str], frozenset], tuple[str, str]]
-    # The model's output classes (keys.txt), used to constrain the generators' random
-    # fallbacks so a synthesized label can never contain an out-of-dict glyph. Filled
-    # from --dict by run_cli; the corpus path is already kept-only (build_corpus).
-    vocab: frozenset = frozenset()
+    gen_text: Callable[[random.Random], str]
     # Per-font overrides of how this charset is drawn, as {font_path: ((char, drawn_as), ...)}.
     # `drawn_as = None` bars the face from that character. Needed where a face draws a
     # character at a codepoint other than the label's: BPG's pre-Unicode-11 Georgian Caps
@@ -63,6 +56,12 @@ class Spec:
     # caps shapes under lowercase labels. Applied to coverage and to the shaped text
     # together, so font choice and rasterization cannot disagree.
     font_remap: dict[str, tuple[tuple[str, str | None], ...]] = field(default_factory=dict)
+    # {font_path: weight} for picking a face, None to pick every file equally often.
+    font_weights: dict[str, float] | None = None
+    # Share of short lines set with wide letter spacing, as on road signs.
+    tracked_frac: float = 0.0
+    # Labels are in visual order, right to left, so what follows a line is on its left.
+    visual_rtl: bool = False
 
 
 # ---------------------------------------------------------------- fonts / shaping
@@ -75,6 +74,14 @@ def discover_fonts(lang: str) -> tuple[str, ...]:
     if not paths:
         raise RuntimeError(f"fc-list found no fonts for lang={lang}")
     return tuple(sorted(set(paths)))
+
+
+@lru_cache(maxsize=1)
+def installed_fonts() -> dict[str, str]:
+    """{file: family}"""
+    out = subprocess.run(["fc-list", "--format", "%{file}\\t%{family[0]}\\n"], capture_output=True, text=True, check=True).stdout
+    pairs = (line.split("\t") for line in out.splitlines())
+    return {path: family for path, family in pairs if path.lower().endswith((".ttf", ".otf"))}
 
 
 @lru_cache(maxsize=None)
@@ -115,7 +122,19 @@ def fonts_for(text: str, spec: "Spec") -> list[str]:
     return [p for p in spec.fonts if need <= _draws(spec, p)]
 
 
+def _pick(fonts: list[str], spec: "Spec", rng: random.Random) -> str:
+    if spec.font_weights is None:
+        return rng.choice(fonts)
+    return rng.choices(fonts, [spec.font_weights[p] for p in fonts])[0]
+
+
 MAX_FALLBACK_FONTS = 3
+ZWJ = "\u200d"
+MAX_TRACKED_LEN = 14
+
+
+def _joins(ch: str) -> bool:
+    return ch == ZWJ or ud.combining(ch) == 9  # 9 is the class of viramas
 
 
 def plan_runs(text: str, spec: "Spec", rng: random.Random) -> list[tuple[str, str]] | None:
@@ -131,7 +150,7 @@ def plan_runs(text: str, spec: "Spec", rng: random.Random) -> list[tuple[str, st
     """
     single = fonts_for(text, spec)
     if single:
-        font = rng.choice(single)
+        font = _pick(single, spec, rng)
         return [(_as_drawn(spec, font, text), font)]
 
     remaining = set(map(ord, text)) - {0x20}
@@ -141,7 +160,7 @@ def plan_runs(text: str, spec: "Spec", rng: random.Random) -> list[tuple[str, st
         best = max(g for g, _ in gains)
         if best == 0:
             return None
-        chosen.append(rng.choice([p for g, p in gains if g == best]))
+        chosen.append(_pick([p for g, p in gains if g == best], spec, rng))
         remaining -= _draws(spec, chosen[-1])
     if remaining:
         return None
@@ -151,6 +170,11 @@ def plan_runs(text: str, spec: "Spec", rng: random.Random) -> list[tuple[str, st
         # A space carries no glyph worth switching fonts for, so it extends the current run
         # (and only opens a new one when it leads the line).
         font = runs[-1][1] if ch == " " and runs else next(p for p in chosen if ord(ch) in _draws(spec, p))
+        # A mark, or a letter joined to the one before, cannot be shaped in another face.
+        if runs and font != runs[-1][1] and (ud.category(ch)[0] == "M" or _joins(runs[-1][0][-1])):
+            font = runs[-1][1]
+            if ord(ch) not in _draws(spec, font):
+                return None
         if runs and runs[-1][1] == font:
             runs[-1] = (runs[-1][0] + ch, font)
         else:
@@ -158,15 +182,24 @@ def plan_runs(text: str, spec: "Spec", rng: random.Random) -> list[tuple[str, st
     return [(_as_drawn(spec, f, t), f) for t, f in runs]
 
 
-def shape_render(runs: list[tuple[str, str]], px: int, rng: random.Random | None, reorder: bool) -> np.ndarray | None:
-    """Coverage (H x W float 0..1) for the text in `runs`, or None on a .notdef glyph.
+def shape_render(runs: list[tuple[str, str]], px: int, rng: random.Random | None, reorder: bool,
+                 tracking: float = 0.0) -> np.ndarray | None:
+    """Coverage (H x W float 0..1) for the text in `runs`, or None on a .notdef glyph."""
+    drawn = shape_marked(runs, px, rng, reorder, tracking)
+    return drawn[0] if drawn else None
+
+
+def shape_marked(runs: list[tuple[str, str]], px: int, rng: random.Random | None, reorder: bool,
+                 tracking: float = 0.0) -> tuple[np.ndarray, list[tuple[int, int, str]]] | None:
+    """`shape_render` and the columns each glyph's ink covers, as (start, end, character).
 
     Shapes with HarfBuzz and rasterizes each glyph at the shaped pen positions. `runs` is
     the (text, font) segmentation from plan_runs, laid out left to right on one baseline at
     one em size — the metric mismatch between a script face and its Latin fallback is what
     a real renderer produces too. `reorder=False` forces LTR with no bidi/reordering (caller
     pre-ordered the string); `reorder=True` uses HB's natural per-script shaping. When `rng`
-    is given, inter-word gaps are jittered while the label keeps single spaces.
+    is given, inter-word gaps are jittered while the label keeps single spaces. `tracking`
+    is extra space after each letter, in ems; word gaps grow with it so they stay words.
     """
     shaped = []
     for run_text, font_path in runs:
@@ -177,7 +210,7 @@ def shape_render(runs: list[tuple[str, str]], px: int, rng: random.Random | None
         buf.guess_segment_properties()
         if not reorder:
             buf.direction = "ltr"
-        hb.shape(hbfont, buf)
+        hb.shape(hbfont, buf, {"liga": False, "clig": False} if tracking else None)
         infos, poss = buf.glyph_infos, buf.glyph_positions
         if any(i.codepoint == 0 for i in infos):
             return None
@@ -186,6 +219,9 @@ def shape_render(runs: list[tuple[str, str]], px: int, rng: random.Random | None
             adv = pos.x_advance
             if rng is not None and run_text[info.cluster] == " ":
                 adv = int(adv * rng.uniform(0.7, 2.4))
+                adv += int(2 * tracking * px * 64)
+            else:
+                adv += int(tracking * px * 64)
             advances.append(adv)
         shaped.append((font_path, infos, poss, advances))
 
@@ -195,7 +231,8 @@ def shape_render(runs: list[tuple[str, str]], px: int, rng: random.Random | None
     baseline = int(px * 1.3)
     canvas = np.zeros((height, width), np.float32)
     x = pad * 64
-    for font_path, infos, poss, advances in shaped:
+    marks = []
+    for (run_text, _), (font_path, infos, poss, advances) in zip(runs, shaped):
         ft = _ft_face(font_path)
         ft.set_pixel_sizes(0, px)
         for info, pos, adv in zip(infos, poss, advances):
@@ -209,6 +246,7 @@ def shape_render(runs: list[tuple[str, str]], px: int, rng: random.Random | None
                 y0, x0 = max(0, gy), max(0, gx)
                 y1, x1 = min(height, gy + gh), min(width, gx + gw)
                 if y1 > y0 and x1 > x0:
+                    marks.append((x0, x1, run_text[info.cluster]))
                     canvas[y0:y1, x0:x1] = np.maximum(canvas[y0:y1, x0:x1], glyph[y0 - gy:y1 - gy, x0 - gx:x1 - gx])
             x += adv
     rows = np.where(canvas.max(axis=1) > 0.05)[0]
@@ -217,7 +255,7 @@ def shape_render(runs: list[tuple[str, str]], px: int, rng: random.Random | None
         return None
     r0, r1 = max(0, rows[0] - pad), min(height, rows[-1] + 1 + pad)
     c0, c1 = max(0, cols[0] - pad), min(width, cols[-1] + 1 + pad)
-    return canvas[r0:r1, c0:c1]
+    return canvas[r0:r1, c0:c1], [(max(a, c0) - c0, min(b, c1) - c0, ch) for a, b, ch in marks]
 
 
 # ---------------------------------------------------------------- image ops
@@ -244,15 +282,25 @@ def background(rng: random.Random, h: int, w: int) -> np.ndarray:
         t = np.cos(angle) * xx / max(w, 1) + np.sin(angle) * yy / max(h, 1)
         t = (t - t.min()) / max(t.max() - t.min(), 1e-6)
         return t[..., None] * c1 + (1 - t[..., None]) * c0
-    grid = rng.choice([6, 10, 16])
-    blob = np.random.default_rng(rng.getrandbits(32)).random((max(2, h // grid), max(2, w // grid), 3)).astype(np.float32)
-    blob = np.asarray(Image.fromarray((blob * 255).astype(np.uint8)).resize((w, h), Image.BILINEAR), np.float32) / 255.0
-    mix = rng.uniform(0.4, 0.85)
-    return mix * blob + (1 - mix) * c0
+    # Texture is mostly light and dark of one colour, in patches wider than a stroke. Specks
+    # of random colour as fine as the letters hide them, and no real surface looks like that.
+    patch = rng.uniform(0.25, 1.0) * h
+    cells = (max(2, round(h / patch) + 1), max(2, round(w / patch) + 1))
+    noise = np.random.default_rng(rng.getrandbits(32))
+    shade = noise.uniform(-1, 1, (*cells, 1)) + rng.uniform(0.0, 0.7) * noise.uniform(-1, 1, (*cells, 3))
+    blob = np.stack([
+        np.asarray(Image.fromarray(shade[..., i].astype(np.float32)).resize((w, h), Image.BICUBIC)) for i in range(3)
+    ], axis=-1)
+    return np.clip(c0 + rng.uniform(0.08, 0.40) * blob, 0, 1).astype(np.float32)
 
 
 def degrade(img: np.ndarray, rng: random.Random, native_h: int) -> np.ndarray:
     pil = Image.fromarray((np.clip(img, 0, 1) * 255).astype(np.uint8))
+    if rng.random() < TINY_FRAC:
+        s = rng.uniform(*TINY_HEIGHT) / pil.height
+        if s < 1:
+            small = pil.resize((max(8, int(pil.width * s)), max(8, int(pil.height * s))), Image.BOX)
+            pil = small.resize(pil.size, Image.BICUBIC)
     if rng.random() < 0.5:
         pil = pil.filter(ImageFilter.GaussianBlur(rng.uniform(0.3, min(0.4 + native_h * 0.03, 1.8))))
     if rng.random() < 0.3:
@@ -276,6 +324,17 @@ def degrade(img: np.ndarray, rng: random.Random, native_h: int) -> np.ndarray:
     return np.clip(out, 0, 1)
 
 
+def _cast_shadow(rng: random.Random, bg: np.ndarray, cov: np.ndarray) -> np.ndarray:
+    """The background with a soft drop shadow of the text, which fills the gaps of letters."""
+    h, w = cov.shape
+    dy, dx = (rng.randint(-max(1, h // 14), max(1, h // 14)) for _ in range(2))
+    soft = Image.fromarray((cov * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(rng.uniform(0.5, h / 20)))
+    moved = Image.new("L", (w, h))
+    moved.paste(soft, (dx, dy))
+    amount = np.asarray(moved, np.float32)[..., None] / 255.0 * rng.uniform(0.3, 0.8)
+    return bg * (1 - amount) + rng.choice((0.0, 0.0, 1.0)) * amount
+
+
 def compose(rng: random.Random, cov: np.ndarray, native_h: int) -> np.ndarray:
     h, w = cov.shape
     bg = background(rng, h, w)
@@ -286,13 +345,45 @@ def compose(rng: random.Random, cov: np.ndarray, native_h: int) -> np.ndarray:
         # readable). Without this every sample is high-contrast and the recognizer fails on
         # faint text. Mirrors the ink generator's low-contrast force.
         mean_bg = bg.mean(axis=(0, 1))
-        ink = np.clip(mean_bg + np.sign(ink - mean_bg) * rng.uniform(0.05, 0.30), 0, 1).astype(np.float32)
+        ink = np.clip(mean_bg + np.sign(ink - mean_bg) * rng.uniform(0.15, 0.30), 0, 1).astype(np.float32)
     elif float(bg.mean()) > 0.5:
         ink = ink * rng.uniform(0.0, 0.35)
     else:
         ink = 1.0 - (1.0 - ink) * rng.uniform(0.0, 0.35)
+    if rng.random() < SHADOW_FRAC:
+        bg = _cast_shadow(rng, bg, cov)
     img = cov[..., None] * ink + (1 - cov[..., None]) * bg
     return degrade(img, rng, native_h)
+
+
+# Chosen by eye from samples sorted by this score.
+MIN_CONTRAST = 1.28
+
+
+def contrast(img: np.ndarray, cov: np.ndarray) -> float:
+    """How far the strokes stand out from the gaps right beside them, in units of how much
+    either varies, at the worst place along the line. Close colours, blur and a busy
+    background all lower it. `legible` compares medians over the whole line, which hides a
+    faded stretch, and does not see blur or clutter."""
+    h, w = cov.shape
+    ink = cov > 0.6
+    reach = 2 * max(1, round(h / 24)) + 1
+    near = np.asarray(Image.fromarray((ink * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(reach))) > 0
+    gap = near & (cov < 0.1)
+    worst = float("inf")
+    edges = np.linspace(0, w, max(1, round(w / h)) + 1).astype(int)
+    for a, b in zip(edges[:-1], edges[1:]):
+        strokes, gaps = img[:, a:b][ink[:, a:b]], img[:, a:b][gap[:, a:b]]
+        if len(strokes) < 30 or len(gaps) < 30:
+            continue
+        apart = strokes.mean(axis=0) - gaps.mean(axis=0)
+        distance = float(np.linalg.norm(apart))
+        if distance < 1e-6:
+            return 0.0
+        axis = apart / distance
+        spread = np.sqrt(((strokes @ axis).var() + (gaps @ axis).var()) / 2)
+        worst = min(worst, distance / (float(spread) + 1e-3))
+    return worst
 
 
 def _to_strip(img: np.ndarray) -> np.ndarray:
@@ -303,10 +394,112 @@ def _to_strip(img: np.ndarray) -> np.ndarray:
     )
 
 
+# ---------------------------------------------------------------- what surrounds a line
+#
+# A detector box is a little generous. On real signs and pages it holds a slice of the next
+# line, a rule, or the icon beside the text, and a model that never saw those reads them as
+# accents, full stops and brackets. None of it is in the label.
+
+NEIGHBOUR_FRAC = 0.25
+RULE_FRAC = 0.06
+ICON_FRAC = 0.06
+RAISED_FRAC = 0.04
+SHADOW_FRAC = 0.06
+TINY_FRAC = 0.10
+TINY_HEIGHT = (15, 26)  # px the line is shrunk to and blown up from
+
+
+def _drawn_line(rng: random.Random, spec: Spec, text: str, px: int) -> np.ndarray | None:
+    runs = plan_runs(text, spec, rng)
+    return shape_render(runs, px, rng, spec.reorder) if runs else None
+
+
+def add_neighbours(rng: random.Random, spec: Spec, cov: np.ndarray, px: int) -> np.ndarray:
+    """`cov` with the near edge of another line above it, below it or both."""
+    parts = [cov]
+    sides = rng.choice((("below",), ("below",), ("above",), ("above", "below")))
+    for side in sides:
+        other = _drawn_line(rng, spec, spec.gen_text(rng), px)
+        if other is None:
+            continue
+        rows = np.where(other.max(axis=1) > 0.05)[0]
+        other = other[rows[0]:rows[-1] + 1]
+        depth = max(2, int(px * rng.uniform(0.05, 0.22)))
+        edge = other[:depth] if side == "below" else other[-depth:]
+        band = np.zeros((edge.shape[0], cov.shape[1]), np.float32)
+        # Neighbours start at the same margin more often than not.
+        at = 0 if rng.random() < 0.6 else rng.randint(-other.shape[1] // 2, cov.shape[1] // 2)
+        src = edge[:, max(0, -at):max(0, -at) + cov.shape[1] - max(0, at)]
+        band[:, max(0, at):max(0, at) + src.shape[1]] = src
+        parts = [*parts, band] if side == "below" else [band, *parts]
+    return np.concatenate(parts)
+
+
+def add_rule(rng: random.Random, cov: np.ndarray, px: int) -> np.ndarray:
+    """`cov` with a ruled line along its foot or head, or filling in after the text."""
+    thick, strength = rng.randint(1, max(1, px // 14)), rng.uniform(0.4, 1.0)
+    if rng.random() < 0.6:
+        rule = np.full((thick, cov.shape[1]), strength, np.float32)
+        return np.concatenate([cov, rule] if rng.random() < 0.75 else [rule, cov])
+    tail = np.zeros((cov.shape[0], rng.randint(px, 4 * px)), np.float32)
+    y = int(cov.shape[0] * rng.uniform(0.62, 0.8))
+    tail[y:y + thick, px // 3:] = strength
+    return np.concatenate([cov, tail], axis=1)
+
+
+def add_icon(rng: random.Random, cov: np.ndarray, px: int) -> np.ndarray:
+    """`cov` with a bullet, button, arrow or tick at one end."""
+    size = max(6, int(px * rng.uniform(0.25, 0.8)))
+    icon = Image.new("L", (size + 2, size + 2))
+    draw, width = ImageDraw.Draw(icon), max(1, size // 8)
+    kind = rng.choice(("disc", "square", "ring", "box", "right", "down", "tick"))
+    box = [1, 1, size, size]
+    if kind == "disc":
+        draw.ellipse(box, fill=255)
+    elif kind == "square":
+        draw.rectangle(box, fill=255)
+    elif kind == "ring":
+        draw.ellipse(box, outline=255, width=width)
+        if rng.random() < 0.5:
+            draw.ellipse([size * 0.3, size * 0.3, size * 0.72, size * 0.72], fill=255)
+    elif kind == "box":
+        draw.rectangle(box, outline=255, width=width)
+    elif kind == "right":
+        draw.line([size * 0.3, 1, size * 0.75, size / 2, size * 0.3, size], fill=255, width=width)
+    elif kind == "down":
+        draw.line([1, size * 0.3, size / 2, size * 0.75, size, size * 0.3], fill=255, width=width)
+    else:
+        draw.line([1, size * 0.55, size * 0.4, size * 0.9, size, size * 0.15], fill=255, width=width)
+    side = np.zeros((cov.shape[0], size + 2 + rng.randint(px // 5, px)), np.float32)
+    top = max(0, (cov.shape[0] - size - 2) // 2)
+    art = np.asarray(icon, np.float32)[:cov.shape[0] - top] / 255.0 * rng.uniform(0.6, 1.0)
+    left = rng.random() < 0.8
+    x = 0 if left else side.shape[1] - art.shape[1]
+    side[top:top + art.shape[0], x:x + art.shape[1]] = art
+    return np.concatenate([side, cov] if left else [cov, side], axis=1)
+
+
+def add_raised_mark(rng: random.Random, spec: Spec, cov: np.ndarray, px: int, label: str) -> tuple[np.ndarray, str]:
+    """`cov` and its label with a small raised reference such as [3] after the text."""
+    mark = f"[{rng.randint(1, 99)}]" if rng.random() < 0.8 else f"[{rng.randint(1, 9)}][{rng.randint(1, 9)}]"
+    small = _drawn_line(rng, spec, mark, max(10, int(px * rng.uniform(0.55, 0.75)))) if set(mark) <= set(spec.charset) else None
+    if small is None or len(label) + len(mark) > MAX_LABEL_LEN:
+        return cov, label
+    ink = np.where(small.max(axis=1) > 0.05)[0]
+    small = small[ink[0]:ink[-1] + 1]
+    side = np.zeros((cov.shape[0], small.shape[1]), np.float32)
+    top = max(0, np.where(cov.max(axis=1) > 0.05)[0][0] - rng.randint(0, 2))
+    small = small[:cov.shape[0] - top]
+    side[top:top + small.shape[0]] = small
+    if spec.visual_rtl:
+        return np.concatenate([side, cov], axis=1), mark + label
+    return np.concatenate([cov, side], axis=1), label + mark
+
+
 # ---------------------------------------------------------------- sampling
 
 
-def make_negative(rng: random.Random, spec: Spec, corpus: list[str]) -> np.ndarray:
+def make_negative(rng: random.Random, spec: Spec) -> np.ndarray:
     """Non-text strip with an empty label (detector false-positive)."""
     h, w = rng.randint(22, 60), rng.randint(48, 320)
     if rng.random() < 0.5:
@@ -326,15 +519,14 @@ def make_negative(rng: random.Random, spec: Spec, corpus: list[str]) -> np.ndarr
     else:
         cov = None
         for _ in range(4):
-            render_text, _ = spec.gen_pair(rng, corpus, spec.vocab)
-            runs = plan_runs(render_text, spec, rng) if render_text.strip() else None
+            runs = plan_runs(spec.gen_text(rng), spec, rng)
             if runs:
                 cov = shape_render(runs, rng.randint(16, 40), rng, spec.reorder)
                 if cov is not None and cov.shape[1] >= 8:
                     break
                 cov = None
         if cov is None:
-            return make_negative(rng, spec, [])
+            return make_negative(rng, spec)
         band = max(3, int(cov.shape[0] * rng.uniform(0.18, 0.32)))
         off = rng.choice([0, cov.shape[0] - band])
         sliver = np.zeros((h, cov.shape[1]), np.float32)
@@ -344,11 +536,11 @@ def make_negative(rng: random.Random, spec: Spec, corpus: list[str]) -> np.ndarr
     return _to_strip(degrade(img, rng, h))
 
 
-def sample_safe(rng, spec, corpus, neg_frac, errs):
+def sample_safe(rng, spec, neg_frac, errs):
     """sample() but never raises — a rare bad font/text/shape combo must not kill a
     long-running worker (that exits non-zero and takes the whole bootstrap with it)."""
     try:
-        return sample(rng, spec, corpus, neg_frac)
+        return sample(rng, spec, neg_frac)
     except Exception:
         if not errs:
             traceback.print_exc()
@@ -356,14 +548,12 @@ def sample_safe(rng, spec, corpus, neg_frac, errs):
         return None
 
 
-def sample(rng: random.Random, spec: Spec, corpus: list[str], neg_frac: float = 0.0) -> tuple[np.ndarray, str] | None:
+def sample(rng: random.Random, spec: Spec, neg_frac: float = 0.0) -> tuple[np.ndarray, str] | None:
     if neg_frac and rng.random() < neg_frac:
-        return make_negative(rng, spec, corpus), ""
+        return make_negative(rng, spec), ""
     for _ in range(8):
-        render_text, label = spec.gen_pair(rng, corpus, spec.vocab)
-        if not render_text.strip():
-            continue
-        runs = plan_runs(render_text, spec, rng)
+        label = spec.gen_text(rng)
+        runs = plan_runs(label, spec, rng)
         if runs is None:
             continue
         # native_h is the detector's oriented-box height; real source text sits ~30-48 px
@@ -373,9 +563,21 @@ def sample(rng: random.Random, spec: Spec, corpus: list[str], neg_frac: float = 
         # confusable letters. Mirrors the ink generator's render floor.
         native_h = rng.randint(30, 60)
         px = max(20, int(native_h * rng.uniform(0.62, 0.9)))
-        cov = shape_render(runs, px, rng, spec.reorder)
+        tracking = 0.0
+        # Asked first, so that scripts without tracking draw the same samples as before.
+        if spec.tracked_frac and len(label) <= MAX_TRACKED_LEN and rng.random() < spec.tracked_frac:
+            tracking = rng.uniform(0.08, 0.5)
+        cov = shape_render(runs, px, rng, spec.reorder, tracking)
         if cov is None or cov.shape[1] < 8:
             continue
+        if rng.random() < RAISED_FRAC:
+            cov, label = add_raised_mark(rng, spec, cov, px, label)
+        if rng.random() < ICON_FRAC:
+            cov = add_icon(rng, cov, px)
+        if rng.random() < RULE_FRAC:
+            cov = add_rule(rng, cov, px)
+        if rng.random() < NEIGHBOUR_FRAC:
+            cov = add_neighbours(rng, spec, cov, px)
         strip_h = max(native_h, cov.shape[0])
         top = (strip_h - cov.shape[0]) // 2
         # Cap horizontal whitespace to ~32px in the resized 48px strip: the detector's boxes
@@ -391,7 +593,7 @@ def sample(rng: random.Random, spec: Spec, corpus: list[str], neg_frac: float = 
         img = compose(rng, strip, strip_h)
         # Drop strips whose degraded ink no longer contrasts with its background: det/rec
         # gate what reaches the recognizer, so illegible (to a human) text is label noise.
-        if not legible(img, strip, strip_h):
+        if not legible(img, strip, strip_h) or contrast(img, strip) < MIN_CONTRAST:
             continue
         if img.shape[1] * STRIP_HEIGHT / img.shape[0] > 1200:
             continue
@@ -411,7 +613,7 @@ def join_to_budget(rng: random.Random, words: list[str], budget: int) -> str:
     return " ".join(out) if out else words[0][:budget]
 
 
-# ---------------------------------------------------------------- CLI
+# ---------------------------------------------------------------- output
 
 
 def write_inspect_sheet(samples, path, annotate, spec: Spec):
@@ -440,52 +642,24 @@ def write_inspect_sheet(samples, path, annotate, spec: Spec):
     Image.fromarray(np.concatenate(cells, axis=0)).save(path)
 
 
-def run_cli(spec: Spec, *, annotate=lambda s: s, extra_args=lambda ap: None):
-    ap = argparse.ArgumentParser(description=f"synthetic rec data: {spec.name}")
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--n", type=int, default=1000)
-    ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--corpus", help="UTF-8 file, one line per row")
-    ap.add_argument("--dict", required=True, help="keys.txt (the model's output classes); constrains random fallbacks")
-    ap.add_argument("--neg-frac", type=float, default=0.0)
-    ap.add_argument("--inspect", action="store_true")
-    ap.add_argument("--prefix", default="")
-    extra_args(ap)
-    args = ap.parse_args()
-
-    spec.vocab = frozenset(
-        ch for ch in (ln.rstrip("\n") for ln in open(args.dict, encoding="utf-8")) if ch
-    )
-    corpus = [ln.strip() for ln in open(args.corpus, encoding="utf-8")] if args.corpus else []
-    corpus = [c for c in corpus if c]
-    rng = random.Random(args.seed)
-    os.makedirs(args.out, exist_ok=True)
-
+def write_dataset(spec: Spec, out: str, n: int, seed: int, prefix: str, neg_frac: float) -> None:
+    """`n` strips under out/images plus their PaddleOCR label file."""
+    rng = random.Random(seed)
+    os.makedirs(os.path.join(out, "images"), exist_ok=True)
+    tag = f"{prefix}_" if prefix else ""
+    labels_path = os.path.join(out, f"labels{('_' + prefix) if prefix else ''}.txt")
     errs: list = []
-    if args.inspect:
-        got = []
-        while len(got) < args.n:
-            s = sample_safe(rng, spec, corpus, args.neg_frac, errs)
-            if s:
-                got.append(s)
-        write_inspect_sheet(got, os.path.join(args.out, "inspect.png"), annotate, spec)
-        print(f"wrote {args.out}/inspect.png ({len(got)} samples)")
-        return
-
-    os.makedirs(os.path.join(args.out, "images"), exist_ok=True)
-    tag = f"{args.prefix}_" if args.prefix else ""
-    labels_path = os.path.join(args.out, f"labels{('_' + args.prefix) if args.prefix else ''}.txt")
-    n = 0
+    done = 0
     with open(labels_path, "w", encoding="utf-8") as labels:
-        while n < args.n:
-            s = sample_safe(rng, spec, corpus, args.neg_frac, errs)
+        while done < n:
+            s = sample_safe(rng, spec, neg_frac, errs)
             if not s:
                 continue
             img, label = s
-            name = f"images/{tag}{spec.name}_{n:07d}.png"
-            Image.fromarray(img).save(os.path.join(args.out, name))
+            name = f"images/{tag}{spec.name}_{done:07d}.png"
+            Image.fromarray(img).save(os.path.join(out, name))
             labels.write(f"{name}\t{label}\n")
-            n += 1
-            if n % 2000 == 0:
-                print(f"  [{args.prefix or '0'}] {n}/{args.n}", flush=True)
-    print(f"wrote {n} samples -> {labels_path} (skipped {len(errs)} errors)")
+            done += 1
+            if done % 2000 == 0:
+                print(f"  [{prefix or '0'}] {done}/{n}", flush=True)
+    print(f"wrote {done} samples -> {labels_path} (skipped {len(errs)} errors)")

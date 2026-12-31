@@ -11,10 +11,10 @@ Mtavruli question, the font constraint, and the per-round results.
 
 Georgian is the Hebrew pipeline with the RTL wrinkle removed. Single script,
 left-to-right, no bidi, no conjuncts, no pre-base matras, no cluster reordering.
-In `recgen.Spec` terms:
+In `script_defs/georgian.py` terms:
 
 - `reorder=False` — HarfBuzz is forced LTR, the caller pre-ordered the string.
-- `gen_pair` returns `(text, text)`; render string and label are the same object.
+- The render string and the label are the same.
 - No `python-bidi`, no downstream visual→logical pass. `PpocrScript::Georgian`
   stays out of `is_rtl()`.
 
@@ -28,7 +28,7 @@ does not belong in it:
 
 - No shared glyphs and no shared corpus, so the merge buys no transfer.
 - `build_corpus.py`'s balance stage equalizes line counts across the scripts
-  returned by `line_script()`. Adding a fifth script would re-cut every existing
+  in the merged script's `members`. Adding a fifth script would re-cut every existing
   script's share of the corpus, and Bengali was already halved once.
 - A merge forces a retrain and a re-eval of a shipping model to add a script
   that shares nothing with it.
@@ -42,14 +42,14 @@ Hebrew slot is the precedent.
 |---|---|---|
 | `U+10D0–10FA` | Mkhedruli, 33 modern letters + 10 archaic (ჱჲჳჴჵჶჷჸჹჺ) | include the whole range |
 | `U+1C90–1CBF` | Mtavruli capitals | include, see below |
-| ASCII | Latin letters, digits, common punctuation | same `BASE` as `gen_hebrew.py` |
-| `KEEP_SET` | `₾` (U+20BE lari), `჻` (U+10FB), `[]%+&@#` | curated, kept regardless of corpus frequency |
+| ASCII | Latin letters, digits, common punctuation | `script.COMMON`, shared by all scripts |
+| `currency`, `symbols` | `₾` (U+20BE lari), `჻` (U+10FB) | curated, kept regardless of corpus frequency |
 
 The archaic Mkhedruli letters need no special handling. `build_corpus.py`'s trim
 stage keeps a non-curated glyph only when it appears at least `--min-count`
 (default 10) times in the raw corpus, so archaic letters that modern Georgian
 does not use drop out of `keys.txt` on their own. Declaring the full block and
-letting the corpus decide is the same pattern `gen_indic.py` uses for the ~20%
+letting the corpus decide is the same pattern `script_defs/indic.py` uses for the ~20%
 unassigned holes in the Indic blocks.
 
 Expected size is roughly 150–170 classes, between Hebrew (114) and the merged
@@ -57,7 +57,7 @@ Indic model (391).
 
 The lari sign is worth calling out. It appears on essentially every price in
 Georgia and is rare in cleaned wiki prose, which is exactly the profile the
-`KEEP_SET` mechanism exists for. It goes in the keep set and gets synth-filled
+`currency` field exists for. It is always kept and gets filled
 to the floor, the way `₪` does for Hebrew.
 
 ## Mtavruli: keep it as its own classes
@@ -82,7 +82,7 @@ Reasoning:
 
 If some downstream consumer ever wants one canonical form, it normalizes in
 `ppocr.rs` after decode. Same call as the Malayalam atomic-chillu note in
-`gen_indic.py`: the recognizer emits what it sees, and consumers with an opinion
+`NEW_SCRIPT.md`: the recognizer emits what it sees, and consumers with an opinion
 apply it themselves.
 
 ### Downstream check for Mtavruli
@@ -117,8 +117,8 @@ a fraction of individual words, and the label follows.
 This gives Mtavruli coverage in real word contexts drawn from the corpus, which
 is what `IMPROVEMENTS.md` argues the coverage stream must do. Repeated synthetic
 placements corrupt the sequence prior that the NRTR head learns, and the Hebrew
-`synth_tail` final-form incident is the recorded example of that failure. Do not
-route Mtavruli coverage through `synth_tail`. Uppercase real lines instead.
+synthetic final-form incident is the recorded example of that failure. Do not
+invent contexts for Mtavruli. Uppercase real lines instead, which `caps` does.
 
 Mixing ratio is a round-1 knob. Start with something like a quarter of lines
 fully uppercased plus occasional single-word uppercasing inside otherwise
@@ -187,7 +187,7 @@ after round 1 repeats a mistake that is already written down.
 **Do the harvest before the first training run**, since round 1 is what the
 Mtavruli decision is being tested on and two designs will not answer it.
 
-- Harvest Google Fonts Georgian faces the way `setup_indic.sh` does. Use **both**
+- Harvest Google Fonts Georgian faces with `fetch_fonts.py`. Use **both**
   `U+10D0` (Mkhedruli AN) and `U+1C90` (Mtavruli AN) as representative
   codepoints, and count them separately so Mtavruli coverage is visible rather
   than assumed. A harvest keyed only on `U+10D0` would report healthy coverage
@@ -201,71 +201,17 @@ Mtavruli decision is being tested on and two designs will not answer it.
 - Never synth-bold by coverage dilation. Hebrew round 3 tried it and regressed
   net; dilation distorts glyph geometry rather than emulating a heavier weight.
 
-Gate the bootstrap on the result. `setup_indic.sh` hard-fails when any of its
-four scripts has zero fonts, since generation would otherwise hang. The Georgian
-equivalent needs a `fc-list :lang=ka` guard plus a separate Mtavruli-coverage
-guard that fails when fewer than some threshold of families render `U+1C90`.
+`gen.py --check` gates the bootstrap: it fails if any kind of line, capitals and prices
+included, cannot be drawn.
 
-## Corpus
+## Corpus and training
 
-```sh
-python prep_corpus.py --charset-from gen_georgian --download \
-    --out data/georgian_corpus.txt \
-    --names kat_wikipedia_2021_100K,kat_newscrawl_2017_100K
-```
+The sources, fonts and capitals settings are in `script_defs/georgian.py`, and
+`setup.sh georgian` runs everything. Georgian has no combining marks to strip.
 
-Leipzig's ISO code for Georgian is `kat`. Confirm the exact tarball names against
-the Leipzig download index at run time; the corpus year and size suffixes vary by
-language and `prep_corpus.py` fetches by exact name.
-
-No `--strip-marks`. Georgian has no combining-mark layer to strip, unlike the
-Hebrew niqqud case.
-
-```sh
-python build_corpus.py --module gen_georgian --raw data/georgian_corpus.txt \
-    --out-corpus data/georgian_corpus.bal.txt \
-    --out-keys paddle/georgian_latin_dict.txt
-```
-
-With a single script, `line_script()` returns one bucket and the balance stage is
-a no-op — the same situation `gen_hebrew.py` is in. Trim and fill do all the
-work: trim drops archaic letters and dead classes below `min_count`, fill lifts
-the lari sign, the paragraph separator, bracket punctuation and any rare-but-real
-Mtavruli letters to the `--floor` (default 300).
-
-Watch the `WARNING: N glyphs still under floor` line from `build_corpus.py`. If
-Mtavruli letters appear there, the uppercase transform in `gen_pair` is running
-too rarely, or `synth_tail` is being asked to cover something it should not.
-
-## Training config and bootstrap
-
-`paddle/georgian_finetune.yml`, derived from `paddle/indic_finetune.yml`:
-
-- `Global.model_name`, `Global.save_model_dir`, `Global.save_res_path`
-- `Global.character_dict_path` → `georgian_latin_dict.txt`
-- `Train.dataset.data_dir` / `Eval.dataset.data_dir` → the Georgian `/dev/shm` path
-- Keep `use_amp: true` / `amp_level: O2` / `amp_dtype: bfloat16`
-- Keep `RecAug.tia_prob: 0.0` — the MLS warp is pure-Python per-pixel and ate
-  ~85% of dataloader CPU; geometry comes from the generator's cv2 warp
-- Keep `RecConAug.ext_data_num: 0` — the generator already supplies length and
-  combination variety
-- **20 epochs.** Synthetic val saturates around epoch 7, and the cosine-LR tail
-  from 10 to 20 is what teaches styled and low-quality text. Hebrew round 2 read
-  white-on-red banners correctly only at epoch 20, with no banner-specific data
-  added. Budget 20 and do not stop at val convergence.
-
-`setup_georgian.sh`, derived from `setup_indic.sh`:
-
-- Swap the font apt line for Georgian packages, plus the Google Fonts harvest
-  described above
-- Swap `LEIPZIG` for the `kat_*` corpus names
-- Replace the four-script font guard with a single `fc-list :lang=ka` guard and
-  the Mtavruli-coverage guard
-- Everything else carries over: cu129 paddle, `/dev/shm` dataset, sharded
-  generation by `--seed`, detached `nohup` train
-
-No negatives. `--neg-frac` was tried in Hebrew round 2 and dropped in round 3;
-the score gate already separates garbage (≤0.6) from text (≥0.93).
+**20 epochs.** Synthetic val saturates around epoch 7, and the cosine-LR tail from 10 to 20
+is what teaches styled and low-quality text. Hebrew round 2 read white-on-red banners
+correctly only at epoch 20, with no banner-specific data added.
 
 ## Export
 
@@ -313,7 +259,6 @@ Process:
 
 Code touchpoints for the harness:
 
-- `scripts/rec_model/run_golden.py:20` — add `"georgian": ["georgian"]` to `FAMILIES`
 - `src/bin/golden_eval.rs:23` — add `"georgian" => PpocrScript::Georgian` to `script_from_slug`
 - `src/bin/viz_pipeline.rs` — add the same arm to its slug match
 
@@ -328,7 +273,6 @@ Rust:
   `as_slug` / `from_slug` arms. Deliberately absent from `is_rtl()`.
 - `src/bin/golden_eval.rs` and `src/bin/viz_pipeline.rs` — `"georgian"` arms in
   their slug matches.
-- `scripts/rec_model/run_golden.py` — `"georgian": ["georgian"]` in `FAMILIES`.
 
 Catalog, `~/AndroidStudioProjects/Translator/catalog_ppocr.py`:
 
@@ -440,7 +384,7 @@ coverage stream was justified entirely by the `Ზ` error; with that error gone
 there is nothing for it to fix, and the exposure change costs ~13% of Mkhedruli
 labels while pushing the caps share of labels from 19.2% to 28.9%. The machinery
 built for it is still correct on its own merits — preferring real corpus text
-over `synth_tail`, and a group-relative floor instead of an absolute 300 — and it
+over synthetic lines, and a group-relative floor instead of an absolute 300 — and it
 is worth keeping for a script whose corpus genuinely starves a class. It is not
 worth spending on this one.
 

@@ -284,6 +284,7 @@ impl OcrEngine {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PpocrScript {
     Arabic,
+    Armenian,
     Cj,
     Cyrillic,
     Devanagari,
@@ -299,6 +300,8 @@ pub enum PpocrScript {
     /// Merged Bengali + Gujarati + Kannada + Malayalam recognizer (one model over the
     /// four non-Devanagari Indic scripts; Devanagari/hi keeps its own recognizer).
     Indic,
+    /// Merged Punjabi (Gurmukhi) + Odia + Sinhala recognizer.
+    Indic2,
     Korean,
     Latin,
     Ta,
@@ -310,6 +313,7 @@ impl PpocrScript {
     pub fn as_slug(&self) -> &'static str {
         match self {
             PpocrScript::Arabic => "arabic",
+            PpocrScript::Armenian => "armenian",
             PpocrScript::Cj => "cj",
             PpocrScript::Cyrillic => "cyrillic",
             PpocrScript::Devanagari => "devanagari",
@@ -318,6 +322,7 @@ impl PpocrScript {
             PpocrScript::Georgian => "georgian",
             PpocrScript::Hebrew => "hebrew",
             PpocrScript::Indic => "indic",
+            PpocrScript::Indic2 => "indic2",
             PpocrScript::Korean => "korean",
             PpocrScript::Latin => "latin",
             PpocrScript::Ta => "ta",
@@ -329,6 +334,7 @@ impl PpocrScript {
     pub fn from_slug(value: &str) -> Option<Self> {
         match value {
             "arabic" => Some(PpocrScript::Arabic),
+            "armenian" => Some(PpocrScript::Armenian),
             "cj" => Some(PpocrScript::Cj),
             "cyrillic" => Some(PpocrScript::Cyrillic),
             "devanagari" => Some(PpocrScript::Devanagari),
@@ -337,6 +343,7 @@ impl PpocrScript {
             "georgian" => Some(PpocrScript::Georgian),
             "hebrew" => Some(PpocrScript::Hebrew),
             "indic" => Some(PpocrScript::Indic),
+            "indic2" => Some(PpocrScript::Indic2),
             "korean" => Some(PpocrScript::Korean),
             "latin" => Some(PpocrScript::Latin),
             "ta" => Some(PpocrScript::Ta),

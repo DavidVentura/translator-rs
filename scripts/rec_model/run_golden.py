@@ -16,8 +16,14 @@ import json
 import os
 import subprocess
 import sys
+from collections import Counter
 
-FAMILIES = {"indic": ["bengali", "gujarati", "kannada", "malayalam"], "hebrew": ["hebrew"], "georgian": ["georgian"]}
+from script import load
+
+# Photo directories of a script, when it is not a single one named after it.
+FAMILIES = {"armenian": ["armenian", "armenian_zoo"], "indic": ["bengali", "gujarati", "kannada", "malayalam"],
+            "indic2": ["punjabi", "odia", "sinhala"]}
+LOOKALIKES = {}
 HERE = os.path.dirname(os.path.abspath(__file__))
 GOLDEN_EVAL = os.path.normpath(os.path.join(HERE, "../../target/debug/golden_eval"))
 
@@ -52,8 +58,17 @@ def run_eval(det, family, mnn, keys, images, out):
                    check=True, capture_output=True)
 
 
+def swaps(pairs, truth, read):
+    """{(true, read): count}: how often one side went missing while the other appeared."""
+    both = [*pairs, *((b, a) for a, b in pairs)]
+    return +Counter({
+        (a, b): min(truth.count(a) - read.count(a), read.count(b) - truth.count(b)) for a, b in both
+    })
+
+
 def score(script, rec_dir):
     te = tl = we = wl = exact = nlines = 0
+    swapped = Counter()
     for gp in sorted(glob.glob(f"data/{script}/*.json")):
         name = os.path.splitext(os.path.basename(gp))[0]
         gt = json.load(open(gp, encoding="utf-8"))
@@ -62,26 +77,30 @@ def score(script, rec_dir):
         for g in gt.values():
             p = min(cands, key=lambda c: lev(c, g)) if cands else ""
             nlines += 1
+            swapped += swaps(LOOKALIKES[script], g, p)
             exact += (p == g)
             te += lev(p, g)
             tl += len(g)
             we += lev(p.split(), g.split())
             wl += len(g.split())
-    return te / max(tl, 1), we / max(wl, 1), exact, nlines, tl
+    return te / max(tl, 1), we / max(wl, 1), exact, nlines, tl, swapped
 
 
 def main():
     det, family = sys.argv[1], sys.argv[2]
     models = [a.split("=", 1) for a in sys.argv[3:]]  # [(label, "mnn:keys"), ...]
-    if family not in FAMILIES:
-        sys.exit(f"family must be one of {list(FAMILIES)}")
+    scripts = FAMILIES.get(family, [family])
+    if not any(gt_images(script) for script in scripts):
+        sys.exit(f"no transcribed photos under data/ for {scripts}")
     if not os.path.exists(GOLDEN_EVAL):
         sys.exit(f"build it first: cargo build --features ppocr --bin golden_eval (missing {GOLDEN_EVAL})")
 
+    pairs = {m.name: m.lookalikes for m in load(family).members}
+    LOOKALIKES.update({photos: pairs.get(photos) or pairs[family] for photos in FAMILIES.get(family, [family])})
     results = {}  # (label, script) -> (cer, wer, exact, nlines, chars)
     for label, spec in models:
         mnn, keys = spec.split(":", 1)
-        for script in FAMILIES[family]:
+        for script in scripts:
             imgs = gt_images(script)
             if not imgs:
                 continue
@@ -94,18 +113,21 @@ def main():
     hdr = f"{'script':12} {'chars':>6} " + " ".join(f"{l:>{w}}" for l in labels)
     print(hdr)
     print("-" * len(hdr))
-    for script in FAMILIES[family]:
+    for script in scripts:
         if not any((l, script) in results for l in labels):
             continue
         chars = next(results[(l, script)][4] for l in labels if (l, script) in results)
         cells = []
         for l in labels:
             if (l, script) in results:
-                cer, wer, ex, nl, _ = results[(l, script)]
+                cer, wer, ex, nl, *_ = results[(l, script)]
                 cells.append(f"{cer:.3f}/{wer:.3f} {ex}/{nl}".rjust(w))
             else:
                 cells.append("-".rjust(w))
         print(f"{script:12} {chars:>6} " + " ".join(cells))
+    for (label, script), result in results.items():
+        if result[5]:
+            print(f"{label} {script} lookalikes, true>read: " + "  ".join(f"{a}>{b} {n}" for (a, b), n in result[5].most_common()))
     print("\n(cells = CER/WER exact/lines)")
 
 
