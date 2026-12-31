@@ -88,6 +88,7 @@ pub use translator_tracker::screen_monitor;
 pub use translator_translate::bergamot;
 #[cfg(feature = "dom-translate")]
 pub use translator_translate::dom_translate;
+pub use translator_translate::engine;
 #[cfg(feature = "html")]
 pub use translator_translate::html_translate;
 pub use translator_translate::language_detect;

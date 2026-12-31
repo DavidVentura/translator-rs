@@ -6,7 +6,7 @@ use crate::catalog::{
     InstallMarker, LangAvailability, LanguageCatalog, LanguageFeature, LanguageTtsRegionV2,
     LanguageTtsV2, PackInstallChecker, PackRecord, TaskInstall, build_catalog_snapshot,
     download_task_installed, plan_delete_superseded_files, plan_language_download,
-    plan_language_install,
+    plan_language_install, resolve_translation_files,
 };
 use crate::catalog::{plan_ocr_engine_downloads, plan_ocr_engine_upgrades, plan_repair};
 use crate::catalog::{plan_translation_upgrades, translation_upgrade_language_codes};
@@ -15,7 +15,7 @@ use crate::tts::TtsEngine;
 
 use super::model::{
     DictionaryPack, LanguageInfo, LanguageResources, OcrPack, PackKind, PpocrScript, SupportPack,
-    TranslationPack, TtsPack,
+    TranslationEngineKind, TranslationFiles, TranslationPack, TtsPack,
 };
 
 struct FakeInstallChecker {
@@ -115,6 +115,7 @@ fn translation_pack(
             from: from.to_string(),
             to: to.to_string(),
             experimental: false,
+            engine: TranslationEngineKind::Slimt,
         }),
         files,
         depends_on,
@@ -491,7 +492,7 @@ fn computes_dependency_closure_and_pack_size_without_double_counting() {
     );
     assert_eq!(
         catalog.translation_size_bytes_for_language(&LanguageCode::from("es")),
-        (20 + 21 + 22 + 23 + 28) + (24 + 25 + 26 + 27 + 28)
+        (20 + 21 + 22 + 23) + (24 + 25 + 26 + 27) + 28
     );
 }
 
@@ -1255,6 +1256,86 @@ fn georgian_recognizer_resolves_for_ka() {
             assert!(!script.is_rtl(), "Georgian is left-to-right");
         }
         other => panic!("ka resolved to the wrong pack kind: {other:?}"),
+    }
+}
+
+#[test]
+fn tinytranslate_languages_install_and_resolve_from_the_shipping_index() {
+    let index = std::path::Path::new("/home/david/AndroidStudioProjects/bucket/index_v8.json");
+    if !index.exists() {
+        return; // the bucket checkout is not present in every environment
+    }
+    let raw = std::fs::read_to_string(index).expect("read index");
+    let catalog = crate::catalog::parse_and_validate_catalog(&raw).expect("parse index");
+    let directions: Vec<(LanguageCode, LanguageCode)> = catalog
+        .packs
+        .values()
+        .filter_map(|pack| match &pack.kind {
+            PackKind::Translation(direction)
+                if direction.engine == TranslationEngineKind::TinyTranslate =>
+            {
+                Some((
+                    LanguageCode::from(direction.from.as_str()),
+                    LanguageCode::from(direction.to.as_str()),
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!directions.is_empty());
+
+    assert!(catalog.has_experimental_translation(&LanguageCode::from("hy")));
+    assert!(!catalog.has_experimental_translation(&LanguageCode::from("es")));
+
+    let english = LanguageCode::from("en");
+    let empty = build_catalog_snapshot(
+        catalog.clone(),
+        "/base".to_string(),
+        &FakeInstallChecker::with_files(&[]),
+    );
+    for (from, to) in directions {
+        assert!(!empty.can_translate(&from, &to), "{from:?}->{to:?}");
+        let added = if from == english { &to } else { &from };
+        let paths: Vec<String> = plan_language_download(&empty, added)
+            .tasks
+            .into_iter()
+            .map(|task| {
+                if task.install_path.ends_with(".ttpack") {
+                    assert_eq!(task.install, TaskInstall::Gunzip, "{}", task.install_path);
+                }
+                task.install_path
+            })
+            .collect();
+        let translation_files: std::collections::HashSet<&str> = paths
+            .iter()
+            .map(String::as_str)
+            .filter(|path| path.ends_with(".ttpack"))
+            .collect();
+        let expected_size: u64 = catalog
+            .packs
+            .values()
+            .flat_map(|pack| &pack.files)
+            .filter(|file| translation_files.contains(file.install_path.as_str()))
+            .map(|file| file.size_bytes)
+            .sum();
+        assert_eq!(
+            catalog.translation_size_bytes_for_language(added),
+            expected_size,
+            "{added:?}"
+        );
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let installed = build_catalog_snapshot(
+            catalog.clone(),
+            "/base".to_string(),
+            &FakeInstallChecker::with_files(&paths),
+        );
+        assert!(
+            matches!(
+                resolve_translation_files(&installed, &from, &to),
+                Some(TranslationFiles::TinyTranslate(_))
+            ),
+            "{from:?}->{to:?} with {paths:?}"
+        );
     }
 }
 
@@ -2095,4 +2176,180 @@ fn language_on_an_unknown_asr_engine_has_no_asr() {
         catalog.asr_pack_id_for_language(&LanguageCode::from("ru")),
         Some(EN_RU_UK_PACK)
     );
+}
+
+fn tinytranslate_catalog() -> LanguageCatalog {
+    let file = |name: &str, role: &str| {
+        format!(
+            r#"{{"name":"{name}","sizeBytes":10,"installPath":"bin/tinytranslate/{name}",
+                "url":"https://example.invalid/{name}.gz","role":"{role}","priority":0}}"#
+        )
+    };
+    let language = |code: &str| {
+        format!(
+            r#""tinytranslate-{code}":{{"feature":"tinytranslateComponent","language":"{code}",
+                "files":[{},{},{}]}}"#,
+            file(&format!("{code}.ttpack"), "languageEmbedding"),
+            file(&format!("{code}_in.ttpack"), "encoder"),
+            file(&format!("{code}_out.ttpack"), "decoder"),
+        )
+    };
+    let direction = |from: &str, to: &str| {
+        format!(
+            r#""translate-{from}-{to}":{{"feature":"translation","engine":"tinytranslate",
+                "from":"{from}","to":"{to}","files":[],
+                "dependsOn":["tinytranslate-core","tinytranslate-{from}","tinytranslate-{to}"]}}"#
+        )
+    };
+    let entry = |code: &str, packs: &str| {
+        format!(
+            r#""{code}":{{"meta":{{"code":"{code}","name":"{code}","shortName":"{code}","script":"Latn"}},
+                "assets":{{"translate":[{packs}]}}}}"#
+        )
+    };
+    let json = format!(
+        r#"{{"formatVersion":6,"generatedAt":0,"dictionaryVersion":1,
+            "sources":{{"languageIndexVersion":1,"languageIndexUpdatedAt":0,
+                        "dictionaryIndexVersion":1,"dictionaryIndexUpdatedAt":0}},
+            "languages":{{{},{},{},{}}},
+            "packs":{{"tinytranslate-core":{{"feature":"tinytranslateComponent","files":[{}]}},
+                {},{},{},{},{},{},{},
+                "translate-en-xx":{{"feature":"translation","engine":"from-the-future",
+                    "from":"en","to":"xx","files":[]}}}}}}"#,
+        entry("en", ""),
+        entry("cy", r#""translate-cy-en","translate-en-cy""#),
+        entry("kk", r#""translate-kk-en","translate-en-kk""#),
+        entry("xx", r#""translate-en-xx""#),
+        file("core.ttpack", "sharedCore"),
+        language("en"),
+        language("cy"),
+        language("kk"),
+        direction("en", "cy"),
+        direction("cy", "en"),
+        direction("en", "kk"),
+        direction("kk", "en"),
+    );
+    crate::catalog::parse_and_validate_catalog(&json).expect("tinytranslate catalog parses")
+}
+
+const TINYTRANSLATE_EN_KK: [&str; 7] = [
+    "bin/tinytranslate/core.ttpack",
+    "bin/tinytranslate/en.ttpack",
+    "bin/tinytranslate/en_in.ttpack",
+    "bin/tinytranslate/en_out.ttpack",
+    "bin/tinytranslate/kk.ttpack",
+    "bin/tinytranslate/kk_in.ttpack",
+    "bin/tinytranslate/kk_out.ttpack",
+];
+const TINYTRANSLATE_CY: [&str; 3] = [
+    "bin/tinytranslate/cy.ttpack",
+    "bin/tinytranslate/cy_in.ttpack",
+    "bin/tinytranslate/cy_out.ttpack",
+];
+
+fn tinytranslate_snapshot(files: &[&str]) -> crate::catalog::CatalogSnapshot {
+    build_catalog_snapshot(
+        tinytranslate_catalog(),
+        "/base".to_string(),
+        &FakeInstallChecker::with_files(files),
+    )
+}
+
+#[test]
+fn language_size_shrinks_to_the_files_still_missing() {
+    let size = |files: &[&str], code: &str| {
+        let to_english = format!("translate-{code}-en");
+        let from_english = format!("translate-en-{code}");
+        crate::catalog::pending_or_installed_size_bytes(
+            &tinytranslate_snapshot(files),
+            &[&to_english, &from_english],
+        )
+    };
+
+    assert_eq!(size(&[], "cy"), 70);
+    assert_eq!(size(&TINYTRANSLATE_EN_KK, "cy"), 30);
+    assert_eq!(size(&TINYTRANSLATE_EN_KK, "kk"), 70);
+}
+
+#[test]
+fn tinytranslate_direction_takes_the_encoder_of_its_source_and_the_decoder_of_its_target() {
+    let snapshot = tinytranslate_snapshot(&TINYTRANSLATE_EN_KK);
+
+    let files = crate::catalog::resolve_translation_files(
+        &snapshot,
+        &LanguageCode::from("kk"),
+        &LanguageCode::from("en"),
+    );
+
+    let Some(TranslationFiles::TinyTranslate(files)) = files else {
+        panic!("expected tinytranslate files, got {files:?}");
+    };
+    assert_eq!(files.core_install_path, "bin/tinytranslate/core.ttpack");
+    assert_eq!(
+        files.src_embedding_install_path,
+        "bin/tinytranslate/kk.ttpack"
+    );
+    assert_eq!(
+        files.src_encoder_install_path,
+        "bin/tinytranslate/kk_in.ttpack"
+    );
+    assert_eq!(
+        files.tgt_embedding_install_path,
+        "bin/tinytranslate/en.ttpack"
+    );
+    assert_eq!(
+        files.tgt_decoder_install_path,
+        "bin/tinytranslate/en_out.ttpack"
+    );
+}
+
+#[test]
+fn tinytranslate_direction_is_unavailable_until_the_core_is_installed() {
+    let snapshot = tinytranslate_snapshot(&TINYTRANSLATE_EN_KK[1..]);
+    let (en, kk) = (LanguageCode::from("en"), LanguageCode::from("kk"));
+
+    assert!(!snapshot.can_translate(&en, &kk));
+    assert!(crate::catalog::resolve_translation_files(&snapshot, &en, &kk).is_none());
+}
+
+#[test]
+fn second_tinytranslate_language_downloads_only_its_own_files() {
+    let snapshot = tinytranslate_snapshot(&TINYTRANSLATE_EN_KK);
+
+    let mut paths = plan_language_download(&snapshot, &LanguageCode::from("cy"))
+        .tasks
+        .into_iter()
+        .map(|task| task.install_path)
+        .collect::<Vec<_>>();
+    paths.sort();
+
+    assert_eq!(paths, TINYTRANSLATE_CY);
+}
+
+#[test]
+fn deleting_the_last_tinytranslate_language_removes_the_shared_files() {
+    let delete_kk = |files: &[&str]| {
+        let mut paths = crate::catalog::plan_delete_language(
+            &tinytranslate_snapshot(files),
+            &LanguageCode::from("kk"),
+        )
+        .file_paths;
+        paths.sort();
+        paths
+    };
+
+    assert_eq!(delete_kk(&TINYTRANSLATE_EN_KK), TINYTRANSLATE_EN_KK);
+    assert_eq!(
+        delete_kk(&[&TINYTRANSLATE_EN_KK[..], &TINYTRANSLATE_CY[..]].concat()),
+        TINYTRANSLATE_EN_KK[4..]
+    );
+}
+
+#[test]
+fn translation_pack_for_an_unknown_engine_leaves_the_rest_of_the_catalog_working() {
+    let snapshot = tinytranslate_snapshot(&TINYTRANSLATE_EN_KK);
+    let en = LanguageCode::from("en");
+
+    assert!(!snapshot.can_translate(&en, &LanguageCode::from("xx")));
+    assert!(snapshot.can_translate(&en, &LanguageCode::from("kk")));
 }

@@ -19,7 +19,7 @@ use translator_core::settings::BackgroundMode;
 use translator_raster::live_frame::StillImage;
 use translator_raster::overlay::prepare_overlay_image;
 use translator_raster::text_metrics::{LineMetrics, measure_line};
-use translator_translate::bergamot::BergamotEngine;
+use translator_translate::engine::TranslationEngine;
 use translator_translate::language_detect::detect_language_robust_code;
 use translator_translate::translate::Translator;
 
@@ -52,7 +52,7 @@ pub fn detect_boxes_from_still(
 
 #[allow(clippy::too_many_arguments)]
 pub fn translate_image_rgba_ppocr_in_snapshot(
-    engine: &Mutex<BergamotEngine>,
+    engine: &Mutex<TranslationEngine>,
     ppocr: &PpocrEngine,
     snapshot: &CatalogSnapshot,
     still: &StillImage,
@@ -1009,7 +1009,7 @@ pub fn ocr_source_for_lines(
 }
 
 fn finalize_image_overlay(
-    engine: &Mutex<BergamotEngine>,
+    engine: &Mutex<TranslationEngine>,
     snapshot: &CatalogSnapshot,
     rgba_bytes: &[u8],
     width: u32,
@@ -1023,7 +1023,7 @@ fn finalize_image_overlay(
 ) -> Result<PreparedImageOverlay, TranslatorError> {
     let t_translate = std::time::Instant::now();
     let (translated_blocks, block_style_ranges) = {
-        let mut engine_guard = engine.lock().expect("bergamot engine lock poisoned");
+        let mut engine_guard = engine.lock().expect("translation engine lock poisoned");
         translate_block_texts(
             &mut engine_guard,
             snapshot,
@@ -1169,7 +1169,7 @@ fn styles_shifted(styles: BlockStyles, offset: usize) -> BlockStyles {
 /// Translate each block piece by piece, one model batch per source language, and stitch every
 /// block back together with its kept pieces verbatim.
 fn translate_block_texts(
-    engine: &mut BergamotEngine,
+    engine: &mut TranslationEngine,
     snapshot: &CatalogSnapshot,
     target_code: &LanguageCode,
     blocks: &[TextBlock],
@@ -1251,7 +1251,7 @@ fn translate_block_texts(
 /// `sources` is `(source_text, source_style_ranges)` per block. Shared by the initial overlay build
 /// (ranges from the OCR blocks) and `retranslate` (ranges recovered from the cached overlay).
 fn translate_from_sources(
-    engine: &mut BergamotEngine,
+    engine: &mut TranslationEngine,
     snapshot: &CatalogSnapshot,
     source_code: &LanguageCode,
     target_code: &LanguageCode,
@@ -1280,7 +1280,7 @@ fn translate_from_sources(
         .collect::<Vec<_>>();
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let on_progress = |_: usize, _: usize| {};
-    let ctx = translator_translate::bergamot::TranslateCtx {
+    let ctx = translator_translate::engine::TranslateCtx {
         cancel: &cancel,
         on_progress: &on_progress,
     };
@@ -1321,7 +1321,7 @@ fn translate_from_sources(
 /// runs them through a fresh alignment, so emphasis/bold/decoration follow the new translation
 /// instead of staying at the previous language's byte offsets.
 pub fn retranslate_overlay(
-    engine: &Mutex<BergamotEngine>,
+    engine: &Mutex<TranslationEngine>,
     snapshot: &CatalogSnapshot,
     overlay: &mut PreparedImageOverlay,
     source_code: &LanguageCode,
@@ -1338,7 +1338,7 @@ pub fn retranslate_overlay(
         })
         .collect();
     let (translated_blocks, target_styles) = {
-        let mut engine_guard = engine.lock().expect("bergamot engine lock poisoned");
+        let mut engine_guard = engine.lock().expect("translation engine lock poisoned");
         translate_from_sources(
             &mut engine_guard,
             snapshot,

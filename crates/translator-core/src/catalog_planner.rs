@@ -8,7 +8,9 @@ use super::model::{
     AssetFileV2, DeletePlan, DownloadPlan, DownloadTask, FileRequirement, FileRole, InstallMarker,
     InstalledTtsPack, LangAvailability, LanguageCatalog, LanguageFeature, MigrationAction,
     MigrationJob, OcrPack, PackKind, PackRecord, ResolvedAsrFiles, ResolvedTtsVoiceFiles,
-    TaskInstall, TtsPack, TtsSpeakerEntry, TtsVoicePackInfo, TtsVoicePickerRegion,
+    TaskInstall, TinyTranslateComponent, TinyTranslateDirection, TranslationEngineKind,
+    TranslationFiles, TtsPack, TtsSpeakerEntry, TtsVoicePackInfo, TtsVoicePickerRegion,
+    translation_direction_from_files,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -561,6 +563,23 @@ where
     selected
 }
 
+/// What installing the packs would still download, or the size of their files
+/// once nothing is missing.
+pub fn pending_or_installed_size_bytes(snapshot: &CatalogSnapshot, root_pack_ids: &[&str]) -> u64 {
+    let missing = status_files_in_snapshot(snapshot, root_pack_ids.iter().copied(), |status| {
+        status.missing_files.iter().collect()
+    });
+    if !missing.is_empty() {
+        return missing.iter().map(|item| item.file.size_bytes).sum();
+    }
+    snapshot
+        .catalog
+        .preferred_files_in_dependency_closure(root_pack_ids.iter().copied())
+        .iter()
+        .map(|file| file.size_bytes)
+        .sum()
+}
+
 pub fn plan_ocr_engine_upgrades(
     snapshot: &CatalogSnapshot,
     language_codes: &[LanguageCode],
@@ -812,6 +831,55 @@ pub fn can_translate(
     }
 
     direction_installed(from_code.as_str(), "en") && direction_installed("en", to_code.as_str())
+}
+
+/// The files that run an installed direction. `None` when the direction isn't
+/// installed.
+pub fn resolve_translation_files(
+    snapshot: &CatalogSnapshot,
+    from_code: &LanguageCode,
+    to_code: &LanguageCode,
+) -> Option<TranslationFiles> {
+    let pack_id = snapshot
+        .catalog
+        .translation_pack_id(from_code.as_str(), to_code.as_str())?;
+    let status = snapshot
+        .pack_statuses
+        .get(&pack_id)
+        .filter(|status| status.installed)?;
+    let PackKind::Translation(pack) = &snapshot.catalog.pack(&pack_id)?.kind else {
+        return None;
+    };
+    match pack.engine {
+        TranslationEngineKind::Slimt => {
+            translation_direction_from_files(&status.active_files).map(TranslationFiles::Slimt)
+        }
+        TranslationEngineKind::TinyTranslate => {
+            let closure = snapshot.catalog.dependency_closure([pack_id.as_str()]);
+            let install_path = |component: TinyTranslateComponent, role: FileRole| {
+                let kind = PackKind::TinyTranslateComponent(component);
+                closure
+                    .iter()
+                    .filter(|id| snapshot.catalog.pack(id).is_some_and(|p| p.kind == kind))
+                    .filter_map(|id| snapshot.pack_statuses.get(id))
+                    .flat_map(|status| &status.active_files)
+                    .find(|file| file.role == role)
+                    .map(|file| file.install_path.clone())
+            };
+            let source = || TinyTranslateComponent::Language(from_code.clone());
+            let target = || TinyTranslateComponent::Language(to_code.clone());
+            Some(TranslationFiles::TinyTranslate(TinyTranslateDirection {
+                core_install_path: install_path(
+                    TinyTranslateComponent::Core,
+                    FileRole::SharedCore,
+                )?,
+                src_embedding_install_path: install_path(source(), FileRole::LanguageEmbedding)?,
+                src_encoder_install_path: install_path(source(), FileRole::Encoder)?,
+                tgt_embedding_install_path: install_path(target(), FileRole::LanguageEmbedding)?,
+                tgt_decoder_install_path: install_path(target(), FileRole::Decoder)?,
+            }))
+        }
+    }
 }
 
 pub(crate) fn installed_tts_pack_id_for_language<C>(

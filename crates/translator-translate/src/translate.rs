@@ -1,19 +1,20 @@
 use std::path::{Path, PathBuf};
 
-use crate::bergamot::{BergamotEngine, ModelPaths, TranslateCtx};
+use crate::bergamot::ModelPaths;
+use crate::engine::{TranslateCtx, TranslationEngine};
 #[cfg(feature = "html")]
 use crate::html_translate;
 use crate::routing::{MixedTextTranslationResult, translate_mixed_texts_in_snapshot};
 use translator_core::api::{LanguageCode, TranslatorError};
-use translator_core::catalog::{CatalogSnapshot, translation_direction_from_files};
+use translator_core::catalog::{CatalogSnapshot, TranslationFiles, resolve_translation_files};
 
 pub struct Translator<'a> {
-    engine: &'a mut BergamotEngine,
+    engine: &'a mut TranslationEngine,
     snapshot: &'a CatalogSnapshot,
 }
 
 impl<'a> Translator<'a> {
-    pub fn new(engine: &'a mut BergamotEngine, snapshot: &'a CatalogSnapshot) -> Self {
+    pub fn new(engine: &'a mut TranslationEngine, snapshot: &'a CatalogSnapshot) -> Self {
         Self { engine, snapshot }
     }
 
@@ -34,7 +35,9 @@ impl<'a> Translator<'a> {
                 to_code.as_str()
             ))
         })?;
-        ensure_plan_loaded(self.engine, &plan).map_err(TranslatorError::translation)
+        self.engine
+            .load(&plan)
+            .map_err(TranslatorError::translation)
     }
 
     pub fn translate_text(
@@ -58,9 +61,8 @@ impl<'a> Translator<'a> {
         Ok(merged.translated_text)
     }
 
-    /// Translate one text and surface per-word alternatives. Only direct (non
-    /// pivoted) language pairs carry alternatives; pivoted pairs translate
-    /// normally with an empty alternatives list.
+    /// Translate one text and surface per-word alternatives. The list is empty
+    /// when the engine behind the final hop can't offer any.
     pub fn translate_text_with_alternatives(
         &mut self,
         from_code: &LanguageCode,
@@ -87,27 +89,10 @@ impl<'a> Translator<'a> {
                 to_code.as_str()
             ))
         })?;
-        ensure_plan_loaded(self.engine, &plan).map_err(TranslatorError::translation)?;
         let mut result = translate_lines_preserving(normalized, |inputs| {
-            match plan.steps.as_slice() {
-                [step] => self
-                    .engine
-                    .translate_multiple_with_alternatives(&inputs, &step.cache_key)
-                    .map_err(TranslatorError::translation),
-                // Pivot (e.g. nl->en->es): translate the first hop plainly, then
-                // run the final hop with alternatives so the offered swaps are in
-                // the target language.
-                [first, second] => {
-                    let intermediate = self
-                        .engine
-                        .translate_multiple(&inputs, &first.cache_key)
-                        .map_err(TranslatorError::translation)?;
-                    self.engine
-                        .translate_multiple_with_alternatives(&intermediate, &second.cache_key)
-                        .map_err(TranslatorError::translation)
-                }
-                _ => Ok(inputs.into_iter().map(plain_translation).collect()),
-            }
+            self.engine
+                .translate_with_alternatives(&plan, &inputs)
+                .map_err(TranslatorError::translation)
         })?;
         // `source_text` stays the original input so a later steer re-derives it.
         result.source_text = text.to_string();
@@ -136,32 +121,9 @@ impl<'a> Translator<'a> {
                 to_code.as_str()
             ))
         })?;
-        ensure_plan_loaded(self.engine, &plan).map_err(TranslatorError::translation)?;
-        match plan.steps.as_slice() {
-            [step] => self
-                .engine
-                .steer(source, forced_prefix, &step.cache_key)
-                .map_err(TranslatorError::translation),
-            // Pivot: re-derive the intermediate (nl->en), then force the target
-            // prefix on the final hop (en->es). Keep the original `source` so a
-            // follow-up steer routes the same way.
-            [first, second] => {
-                let intermediate = self
-                    .engine
-                    .translate_multiple(&[source.to_string()], &first.cache_key)
-                    .map_err(TranslatorError::translation)?;
-                let pivot = intermediate.into_iter().next().unwrap_or_default();
-                let mut result = self
-                    .engine
-                    .steer(&pivot, forced_prefix, &second.cache_key)
-                    .map_err(TranslatorError::translation)?;
-                result.source_text = source.to_string();
-                Ok(result)
-            }
-            _ => Err(TranslatorError::translation(
-                "cannot steer an empty translation plan",
-            )),
-        }
+        self.engine
+            .steer(&plan, source, forced_prefix)
+            .map_err(TranslatorError::translation)
     }
 
     pub fn translate_texts(
@@ -182,7 +144,9 @@ impl<'a> Translator<'a> {
                 to_code.as_str()
             ))
         })?;
-        execute_translation_plan(self.engine, &plan, texts).map_err(TranslatorError::translation)
+        self.engine
+            .translate(&plan, texts)
+            .map_err(TranslatorError::translation)
     }
 
     /// Cancellable, progress-reporting [`Self::translate_texts`]. Errors with
@@ -206,7 +170,8 @@ impl<'a> Translator<'a> {
                 to_code.as_str()
             ))
         })?;
-        execute_translation_plan_ctx(self.engine, &plan, texts, ctx)
+        self.engine
+            .translate_ctx(&plan, texts, ctx)
             .map_err(TranslatorError::translation)?
             .ok_or_else(TranslatorError::cancelled)
     }
@@ -299,7 +264,9 @@ impl<'a> Translator<'a> {
         ) else {
             return Ok(None);
         };
-        match execute_translation_plan_with_alignment_ctx(self.engine, &plan, texts, ctx)
+        match self
+            .engine
+            .translate_with_alignment_ctx(&plan, texts, ctx)
             .map_err(TranslatorError::translation)?
         {
             Some(result) => Ok(Some(result)),
@@ -438,15 +405,33 @@ pub fn remap_byte_ranges_through_alignment(
         return Vec::new();
     }
     let src_char_byte = char_byte_offsets(&twa.source_text);
+    let src_char_ranges = src_ranges
+        .iter()
+        .map(|&(begin, end)| {
+            let char_at = |byte: u32| src_char_byte.partition_point(|&b| b < byte as usize) as u64;
+            (char_at(begin), char_at(end))
+        })
+        .collect::<Vec<_>>();
+    // An alignment can be as coarse as a whole sentence; a styled word inside it
+    // says nothing about the rest.
+    let mostly_styled = twa
+        .alignments
+        .iter()
+        .filter(|a| {
+            let styled = src_char_ranges
+                .iter()
+                .map(|&(begin, end)| end.min(a.src_end).saturating_sub(begin.max(a.src_begin)))
+                .sum::<u64>();
+            styled * 2 >= a.src_end - a.src_begin
+        })
+        .collect::<Vec<_>>();
     let tgt_char_byte = char_byte_offsets(&twa.translated_text);
     let tgt_len = twa.translated_text.len();
     let mut out: Vec<(u32, u32)> = Vec::new();
-    for &(bs, be) in src_ranges {
-        let c0 = src_char_byte.partition_point(|&b| b < bs as usize);
-        let c1 = src_char_byte.partition_point(|&b| b < be as usize);
+    for (c0, c1) in src_char_ranges {
         let (mut lo, mut hi) = (usize::MAX, 0usize);
-        for a in &twa.alignments {
-            if (a.src_begin as usize) < c1 && (a.src_end as usize) > c0 {
+        for a in &mostly_styled {
+            if a.src_begin < c1 && a.src_end > c0 {
                 lo = lo.min(a.tgt_begin as usize);
                 hi = hi.max(a.tgt_end as usize);
             }
@@ -483,12 +468,28 @@ pub fn identity_char_alignments(text: &str) -> Vec<TokenAlignment> {
         .collect()
 }
 
+/// The model files of one hop, which also decide the engine that runs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepModel {
+    Slimt(ModelPaths),
+    TinyTranslate(TinyTranslatePaths),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TinyTranslatePaths {
+    pub core: PathBuf,
+    pub src_embedding: PathBuf,
+    pub src_encoder: PathBuf,
+    pub tgt_embedding: PathBuf,
+    pub tgt_decoder: PathBuf,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranslationStep {
     pub from_code: String,
     pub to_code: String,
     pub cache_key: String,
-    pub paths: ModelPaths,
+    pub model: StepModel,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -551,17 +552,31 @@ pub fn resolve_translation_plan_in_snapshot(
     }
 
     let step = |from: &str, to: &str| {
-        let pack_id = snapshot.catalog.translation_pack_id(from, to)?;
-        let status = snapshot.pack_statuses.get(&pack_id)?;
-        if !status.installed {
-            return None;
-        }
-        let direction = translation_direction_from_files(&status.active_files)?;
+        let files = resolve_translation_files(
+            snapshot,
+            &LanguageCode::from(from),
+            &LanguageCode::from(to),
+        )?;
+        let model = match &files {
+            TranslationFiles::Slimt(direction) => {
+                StepModel::Slimt(build_model_paths(&snapshot.base_dir, direction, to))
+            }
+            TranslationFiles::TinyTranslate(direction) => {
+                let absolute = |path: &str| absolute_install_path(&snapshot.base_dir, path);
+                StepModel::TinyTranslate(TinyTranslatePaths {
+                    core: absolute(&direction.core_install_path),
+                    src_embedding: absolute(&direction.src_embedding_install_path),
+                    src_encoder: absolute(&direction.src_encoder_install_path),
+                    tgt_embedding: absolute(&direction.tgt_embedding_install_path),
+                    tgt_decoder: absolute(&direction.tgt_decoder_install_path),
+                })
+            }
+        };
         Some(TranslationStep {
             from_code: from.to_string(),
             to_code: to.to_string(),
             cache_key: cache_key(from, to),
-            paths: build_model_paths(&snapshot.base_dir, &direction, to),
+            model,
         })
     };
 
@@ -576,88 +591,6 @@ pub fn resolve_translation_plan_in_snapshot(
     Some(TranslationPlan { steps })
 }
 
-pub fn execute_translation_plan(
-    engine: &mut BergamotEngine,
-    plan: &TranslationPlan,
-    texts: &[String],
-) -> Result<Vec<String>, String> {
-    ensure_plan_loaded(engine, plan)?;
-    match plan.steps.as_slice() {
-        [step] => engine.translate_multiple(texts, &step.cache_key),
-        [first, second] => engine.pivot_multiple(&first.cache_key, &second.cache_key, texts),
-        _ => Ok(Vec::new()),
-    }
-}
-
-/// Cancellable, progress-reporting [`execute_translation_plan`]. `Ok(None)`
-/// means the run was cancelled.
-pub fn execute_translation_plan_ctx(
-    engine: &mut BergamotEngine,
-    plan: &TranslationPlan,
-    texts: &[String],
-    ctx: &TranslateCtx,
-) -> Result<Option<Vec<String>>, String> {
-    ensure_plan_loaded(engine, plan)?;
-    match plan.steps.as_slice() {
-        [step] => engine.translate_multiple_ctx(texts, &step.cache_key, ctx),
-        [first, second] => {
-            engine.pivot_multiple_ctx(&first.cache_key, &second.cache_key, texts, ctx)
-        }
-        _ => Ok(Some(Vec::new())),
-    }
-}
-
-pub fn execute_translation_plan_with_alignment(
-    engine: &mut BergamotEngine,
-    plan: &TranslationPlan,
-    texts: &[String],
-) -> Result<Vec<TranslationWithAlignment>, String> {
-    ensure_plan_loaded(engine, plan)?;
-    if log::log_enabled!(log::Level::Trace) {
-        for (i, t) in texts.iter().enumerate() {
-            log::trace!("[bergamot in {i}/{}] {:?}", texts.len(), t);
-        }
-    }
-    let result = match plan.steps.as_slice() {
-        [step] => engine.translate_multiple_with_alignment(texts, &step.cache_key),
-        [first, second] => {
-            engine.pivot_multiple_with_alignment(&first.cache_key, &second.cache_key, texts)
-        }
-        _ => Ok(Vec::new()),
-    }?;
-    if log::log_enabled!(log::Level::Trace) {
-        for (i, t) in result.iter().enumerate() {
-            log::trace!(
-                "[bergamot out {i}/{}] {:?}",
-                result.len(),
-                t.translated_text
-            );
-        }
-    }
-    Ok(result)
-}
-
-/// Cancellable, progress-reporting [`execute_translation_plan_with_alignment`].
-/// `Ok(None)` means cancelled.
-pub fn execute_translation_plan_with_alignment_ctx(
-    engine: &mut BergamotEngine,
-    plan: &TranslationPlan,
-    texts: &[String],
-    ctx: &TranslateCtx,
-) -> Result<Option<Vec<TranslationWithAlignment>>, String> {
-    ensure_plan_loaded(engine, plan)?;
-    match plan.steps.as_slice() {
-        [step] => engine.translate_multiple_with_alignment_ctx(texts, &step.cache_key, ctx),
-        [first, second] => engine.pivot_multiple_with_alignment_ctx(
-            &first.cache_key,
-            &second.cache_key,
-            texts,
-            ctx,
-        ),
-        _ => Ok(Some(Vec::new())),
-    }
-}
-
 /// HTML translation runs entirely Rust-side: html5ever parses each fragment,
 /// scope-grouped text leaves are flattened to plain strings, slimt translates
 /// them with token alignments, and we splice the translated content back into
@@ -665,29 +598,22 @@ pub fn execute_translation_plan_with_alignment_ctx(
 /// pass through verbatim). This replaces slimt's old C++ HTML mode.
 #[cfg(feature = "html")]
 pub fn translate_html_via_dom(
-    engine: &mut BergamotEngine,
+    engine: &mut TranslationEngine,
     plan: &TranslationPlan,
     fragments: &[String],
 ) -> Result<Vec<String>, String> {
     html_translate::translate_html_with(fragments, |scope_texts| {
-        execute_translation_plan_with_alignment(engine, plan, scope_texts)
+        engine.translate_with_alignment(plan, scope_texts)
     })
 }
 
 #[cfg(not(feature = "html"))]
 pub fn translate_html_via_dom(
-    _engine: &mut BergamotEngine,
+    _engine: &mut TranslationEngine,
     _plan: &TranslationPlan,
     _fragments: &[String],
 ) -> Result<Vec<String>, String> {
     Err("HTML translation requires the `html` feature".to_string())
-}
-
-fn ensure_plan_loaded(engine: &mut BergamotEngine, plan: &TranslationPlan) -> Result<(), String> {
-    for step in &plan.steps {
-        engine.load_model_into_cache(&step.paths, &step.cache_key)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -713,6 +639,33 @@ mod tests {
                 options: Vec::new(),
             }],
         }
+    }
+
+    #[test]
+    fn a_styled_word_does_not_style_the_sentence_aligned_as_a_whole() {
+        let twa = TranslationWithAlignment {
+            source_text: "Do not enter. STOP".to_string(),
+            translated_text: "No entrar. ALTO".to_string(),
+            alignments: vec![
+                TokenAlignment {
+                    src_begin: 0,
+                    src_end: 13,
+                    tgt_begin: 0,
+                    tgt_end: 10,
+                },
+                TokenAlignment {
+                    src_begin: 14,
+                    src_end: 18,
+                    tgt_begin: 11,
+                    tgt_end: 15,
+                },
+            ],
+        };
+
+        assert_eq!(
+            remap_byte_ranges_through_alignment(&[(3, 6), (14, 18)], &twa),
+            [(11, 15)]
+        );
     }
 
     #[test]

@@ -11,6 +11,7 @@ path = "src/lib.rs"
 [dependencies]
 translator-core = { path = "../translator-core", features = ["script-from-unicode"] }
 slimt-sys = { git = "https://github.com/DavidVentura/slimt-sys" }
+tinytranslate = { path = "../../../tinytranslate", optional = true }
 cld2 = { git = "https://github.com/DavidVentura/rust-cld2" }
 encoding_rs = "0.8"
 regex = "1"
@@ -23,6 +24,7 @@ markup5ever = { version = "0.38", optional = true }
 markup5ever_rcdom = { version = "0.38", optional = true }
 
 [features]
+tinytranslate = ["dep:tinytranslate"]
 uniffi = ["dep:uniffi", "translator-core/uniffi"]
 dom-translate = ["dep:markup5ever", "dep:markup5ever_rcdom"]
 html = ["dom-translate", "dep:html5ever"]

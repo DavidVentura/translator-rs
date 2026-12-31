@@ -3,11 +3,10 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::bergamot::BergamotEngine;
+use crate::engine::TranslationEngine;
 use crate::language_detect::detect_language_robust_code;
 use crate::translate::{
-    TranslationWithAlignment, execute_translation_plan, execute_translation_plan_with_alignment,
-    identity_char_alignments, resolve_translation_plan_in_snapshot,
+    TranslationWithAlignment, identity_char_alignments, resolve_translation_plan_in_snapshot,
 };
 use translator_core::api::{LanguageCode, ScriptedLanguage};
 use translator_core::catalog::CatalogSnapshot;
@@ -175,7 +174,7 @@ pub fn plan_batch_text_translation(
 }
 
 pub fn translate_mixed_texts_in_snapshot(
-    engine: &mut BergamotEngine,
+    engine: &mut TranslationEngine,
     snapshot: &CatalogSnapshot,
     inputs: &[String],
     forced_source_code: Option<&str>,
@@ -214,7 +213,7 @@ pub fn translate_mixed_texts_in_snapshot(
         ) else {
             continue;
         };
-        let batch_results = execute_translation_plan(engine, &plan, &batch.texts)?;
+        let batch_results = engine.translate(&plan, &batch.texts)?;
         translations.extend(batch.texts.into_iter().zip(batch_results).map(
             |(source_text, translated_text)| TextTranslation {
                 source_text,
@@ -235,7 +234,7 @@ pub fn translate_mixed_texts_in_snapshot(
 /// alignments; batched inputs run the plan with alignment. Internal (the FFI surface uses the
 /// alignment-free [`MixedTextTranslationResult`]).
 pub fn translate_mixed_texts_with_alignment_in_snapshot(
-    engine: &mut BergamotEngine,
+    engine: &mut TranslationEngine,
     snapshot: &CatalogSnapshot,
     inputs: &[String],
     forced_source_code: Option<&str>,
@@ -268,11 +267,7 @@ pub fn translate_mixed_texts_with_alignment_in_snapshot(
         ) else {
             continue;
         };
-        translations.extend(execute_translation_plan_with_alignment(
-            engine,
-            &plan,
-            &batch.texts,
-        )?);
+        translations.extend(engine.translate_with_alignment(&plan, &batch.texts)?);
     }
 
     Ok(translations)

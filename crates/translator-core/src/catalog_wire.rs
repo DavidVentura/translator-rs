@@ -10,8 +10,9 @@ use super::model::{
     AsrEngine, AsrModelLanguage, AsrPack, AssetFileV2, AssetPackMetadataV2, CatalogSourcesV2,
     DictionaryPack, FileRequirement, FileRole, InstallMarker, LanguageAsr, LanguageCatalog,
     LanguageFeature, LanguageInfo, LanguageResources, LanguageTtsRegionV2, LanguageTtsV2,
-    MigrationEntry, OcrPack, PackKind, PackRecord, PpocrScript, SupportPack, TranslationPack,
-    TtsPack, ZipArchive, tts_pack_ids_from_config,
+    MigrationEntry, OcrPack, PackKind, PackRecord, PpocrScript, SupportPack,
+    TinyTranslateComponent, TranslationEngineKind, TranslationPack, TtsPack, ZipArchive,
+    tts_pack_ids_from_config,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -112,6 +113,11 @@ struct PackCommonWire {
     depends_on: Vec<String>,
 }
 
+// Catalogs written before a second engine existed don't name one.
+fn slimt_engine() -> String {
+    "slimt".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "feature")]
 enum AssetPackWire {
@@ -121,6 +127,15 @@ enum AssetPackWire {
         to: String,
         #[serde(default)]
         experimental: bool,
+        #[serde(default = "slimt_engine")]
+        engine: String,
+        #[serde(flatten)]
+        common: PackCommonWire,
+    },
+    #[serde(rename = "tinytranslateComponent")]
+    TinyTranslateComponent {
+        #[serde(default)]
+        language: Option<String>,
         #[serde(flatten)]
         common: PackCommonWire,
     },
@@ -390,6 +405,7 @@ impl AssetPackWire {
                 from,
                 to,
                 experimental,
+                engine,
                 common,
             } => PackRecord {
                 id,
@@ -399,6 +415,16 @@ impl AssetPackWire {
                     from,
                     to,
                     experimental,
+                    engine: TranslationEngineKind::from_wire(&engine)?,
+                }),
+            },
+            AssetPackWire::TinyTranslateComponent { language, common } => PackRecord {
+                id,
+                files: parse_files(common.files)?,
+                depends_on: common.depends_on,
+                kind: PackKind::TinyTranslateComponent(match normalized(language) {
+                    Some(code) => TinyTranslateComponent::Language(LanguageCode::from(code)),
+                    None => TinyTranslateComponent::Core,
                 }),
             },
             AssetPackWire::Ocr {

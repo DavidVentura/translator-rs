@@ -95,6 +95,7 @@ pdf = [
 odt = ["translator-doc/odt"]
 dom-translate = ["translator-translate/dom-translate"]
 html = ["dom-translate", "translator-translate/html"]
+tinytranslate = ["translator-translate/tinytranslate"]
 epub = ["translator-doc/epub"]
 http = ["dep:rouille", "dep:rand", "html", "image-render"]
 image-render = [
@@ -179,6 +180,11 @@ mupdf = { git = "https://github.com/DavidVentura/mupdf-rs", optional = true, def
 name = "translate_smoke"
 path = "tests/translate_smoke.rs"
 required-features = ["html"]
+
+[[test]]
+name = "mixed_engines_smoke"
+path = "tests/mixed_engines_smoke.rs"
+required-features = ["html", "tinytranslate"]
 
 [[test]]
 name = "session_smoke"

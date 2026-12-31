@@ -3,18 +3,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::api::{LanguageCode, TranslatorError};
-use crate::bergamot::{BergamotEngine, TranslateCtx};
 use crate::catalog::{
     CatalogSnapshot, DeletePlan, DownloadPlan, DownloadTask, FsPackInstallChecker,
-    LanguageAvailabilityRow, LanguageOverview, MigrationJob, PackInstallChecker,
+    LanguageAvailabilityRow, LanguageFeature, LanguageOverview, MigrationJob, PackInstallChecker,
     build_catalog_snapshot, build_language_overview, download_task_installed,
-    language_rows_in_snapshot, parse_and_validate_catalog, plan_asr_download, plan_delete_asr,
-    plan_delete_dictionary, plan_delete_language, plan_delete_superseded_tts,
-    plan_delete_support_by_kind, plan_delete_tts, plan_delete_tts_pack, plan_dictionary_download,
-    plan_language_install, plan_migrations, plan_support_download_by_kind, plan_tts_download,
-    select_best_catalog,
+    language_rows_in_snapshot, parse_and_validate_catalog, pending_or_installed_size_bytes,
+    plan_asr_download, plan_delete_asr, plan_delete_dictionary, plan_delete_language,
+    plan_delete_superseded_tts, plan_delete_support_by_kind, plan_delete_tts, plan_delete_tts_pack,
+    plan_dictionary_download, plan_language_install, plan_migrations,
+    plan_support_download_by_kind, plan_tts_download, select_best_catalog,
 };
 use crate::cpu::{CpuTopology, InferenceThreads};
+use crate::engine::{TranslateCtx, TranslationEngine};
 use crate::install::{InstallError, Installation};
 use crate::routing::MixedTextTranslationResult;
 #[cfg(feature = "ppocr")]
@@ -79,7 +79,7 @@ pub struct TranslatorSession {
     /// What `set_inference_threads` last resolved to, kept so the CPU probe
     /// measures with the count the models load with.
     inference_threads: Mutex<NonZeroUsize>,
-    bergamot: Mutex<BergamotEngine>,
+    translation: Mutex<TranslationEngine>,
     #[cfg(feature = "tts")]
     tts: Mutex<TtsEngine>,
     #[cfg(feature = "dictionary")]
@@ -96,7 +96,7 @@ impl TranslatorSession {
             snapshot: RwLock::new(Arc::new(snapshot)),
             document_cancel: AtomicBool::new(false),
             inference_threads: Mutex::new(cpu.performance_cores()),
-            bergamot: Mutex::new(BergamotEngine::new()),
+            translation: Mutex::new(TranslationEngine::new()),
             #[cfg(feature = "tts")]
             tts: Mutex::new(TtsEngine::new(cpu.performance_cores())),
             #[cfg(feature = "dictionary")]
@@ -119,8 +119,8 @@ impl TranslatorSession {
         Self::from_snapshot(snapshot, cpu)
     }
 
-    fn engine(&self) -> &Mutex<BergamotEngine> {
-        &self.bergamot
+    fn engine(&self) -> &Mutex<TranslationEngine> {
+        &self.translation
     }
 
     #[cfg(feature = "ppocr")]
@@ -764,12 +764,24 @@ impl TranslatorSession {
         let snap = self.snapshot();
         let code = LanguageCode::from(language_code);
         match feature {
-            Feature::Core => snap.catalog.translation_size_bytes_for_language(&code),
-            Feature::Tts => snap.catalog.tts_size_bytes_for_language(&code),
+            Feature::Core => {
+                let pack_ids: Vec<&str> = snap
+                    .catalog
+                    .root_pack_ids_for_feature(&code, LanguageFeature::Translation)
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                pending_or_installed_size_bytes(&snap, &pack_ids)
+            }
+            Feature::Tts => snap
+                .catalog
+                .default_tts_pack_id_for_language(&code)
+                .map(|pack_id| pending_or_installed_size_bytes(&snap, &[&pack_id]))
+                .unwrap_or(0),
             Feature::Asr => snap
                 .catalog
                 .asr_pack_id_for_language(&code)
-                .map(|pack_id| snap.catalog.pack_size_bytes(pack_id))
+                .map(|pack_id| pending_or_installed_size_bytes(&snap, &[pack_id]))
                 .unwrap_or(0),
             Feature::Dictionary => snap
                 .catalog
@@ -783,6 +795,12 @@ impl TranslatorSession {
                 .map(|info| info.size as u64)
                 .unwrap_or(0),
         }
+    }
+
+    pub fn has_experimental_translation(&self, language_code: &str) -> bool {
+        self.snapshot()
+            .catalog
+            .has_experimental_translation(&LanguageCode::from(language_code))
     }
 
     pub fn support_size_bytes_by_kind(&self, support_kind: &str) -> u64 {

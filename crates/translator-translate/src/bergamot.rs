@@ -1,7 +1,8 @@
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use slimt_sys::{
     AlternativesOptions, BlockingService, TranslationModel as SlimtModel,
@@ -11,27 +12,14 @@ use slimt_sys::{
 
 use translator_core::thread_priority::BackgroundPriority;
 
-use crate::sentence_split::split_sentences;
+use crate::engine::{TranslateCtx, configured_workers};
+use crate::split_plan::{AlignedSentence, SplitPlan};
 use crate::translate::{
     TokenAlignment, TranslationWithAlignment, TranslationWithAlternatives, WordAlternative,
     WordAlternatives,
 };
 
-/// Per-call cancellation + progress, plumbed from the document layer down to
-/// the single slimt call. `cancel` is polled by slimt worker threads, which
-/// abort within ~one batch once it is set. `on_progress` is invoked from those
-/// worker threads as each input completes, with `(bytes_done, bytes_total)`
-/// weighted by source length — longer inputs cost proportionally more decode
-/// time, so a length-weighted fraction climbs at a near-constant rate rather
-/// than decelerating as the batcher drains short→long. It must be cheap and
-/// non-blocking (bump an atomic / post to the UI; no contended lock).
-pub struct TranslateCtx<'a> {
-    pub cancel: &'a AtomicBool,
-    pub on_progress: &'a (dyn Fn(usize, usize) + Sync),
-}
-
 const DEFAULT_CACHE_SIZE: usize = 8192;
-const DEFAULT_WORKERS: usize = 4;
 
 /// Alternatives harvesting knobs. `gate` is the minimum probability a candidate
 /// needs to be offered — lower surfaces more (noisier) words. There is a genuine
@@ -66,15 +54,14 @@ pub struct BergamotEngine {
 
 impl BergamotEngine {
     pub fn new() -> Self {
-        let workers = std::env::var("TRANSLATOR_WORKERS")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(DEFAULT_WORKERS);
+        Self::with_workers(configured_workers())
+    }
+
+    pub fn with_workers(workers: NonZeroUsize) -> Self {
         // slimt's workers inherit the priority of the thread that creates them.
         let _priority = BackgroundPriority::enter();
         Self {
-            service: BlockingService::with_workers(workers, DEFAULT_CACHE_SIZE),
+            service: BlockingService::with_workers(workers.get(), DEFAULT_CACHE_SIZE),
             models: HashMap::new(),
         }
     }
@@ -338,7 +325,10 @@ impl BergamotEngine {
         }
         let refs: Vec<&str> = plan.sentences.iter().map(String::as_str).collect();
         let raw = catch_slimt_panic(|| Ok(translate(&refs)))?;
-        Ok(raw.map(|r| plan.recombine_with_alignment(inputs, r)))
+        Ok(raw.map(|sentences| {
+            let sentences = sentences.into_iter().map(aligned_sentence).collect();
+            plan.recombine_with_alignment(inputs, sentences)
+        }))
     }
 
     fn translate_split_with_alternatives(
@@ -361,7 +351,7 @@ impl BergamotEngine {
         }
         let refs: Vec<&str> = plan.sentences.iter().map(String::as_str).collect();
         let raw = catch_slimt_panic(|| Ok(translate(&refs)))?;
-        Ok(raw.map(|r| plan.recombine_with_alternatives(inputs, r)))
+        Ok(raw.map(|r| recombine_with_alternatives(&plan, inputs, r)))
     }
 
     pub fn clear(&mut self) {
@@ -381,168 +371,71 @@ impl Default for BergamotEngine {
     }
 }
 
-/// Bookkeeping for sentence-level pre-splitting. For each Rust-level input
-/// we record where its sentences land in a flat batch passed to slimt; the
-/// recombine step uses that to stitch translations and alignment offsets
-/// back into one per-input result.
-struct SplitPlan {
-    /// Flat list of sentences sent to slimt, in order.
-    sentences: Vec<String>,
-    /// For each Rust-level input: the range of indices into `sentences`
-    /// occupied by that input's pieces, plus the source-side char offset
-    /// of each sentence within the original input. The char offset lets
-    /// us shift per-sentence alignment src ranges back into the original
-    /// input's coordinate space.
-    inputs: Vec<InputPieces>,
-}
-
-struct InputPieces {
-    /// Half-open range into `SplitPlan::sentences` belonging to this input.
-    range: std::ops::Range<usize>,
-    /// `src_char_offsets[k]` is the char index (within the original input)
-    /// at which sentence `range.start + k` begins. Used to re-base
-    /// per-sentence src alignments.
-    src_char_offsets: Vec<u64>,
-}
-
-impl SplitPlan {
-    fn build(inputs: &[String]) -> Self {
-        let mut sentences: Vec<String> = Vec::new();
-        let mut input_meta = Vec::with_capacity(inputs.len());
-        for input in inputs {
-            let start = sentences.len();
-            let mut src_char_offsets = Vec::new();
-            for slice in split_sentences(input) {
-                let byte_offset = slice.as_ptr() as usize - input.as_ptr() as usize;
-                let char_offset = input[..byte_offset].chars().count() as u64;
-                src_char_offsets.push(char_offset);
-                sentences.push(slice.to_string());
+fn recombine_with_alternatives(
+    plan: &SplitPlan,
+    inputs: &[String],
+    raw: Vec<SlimtTranslationWithAlternatives>,
+) -> Vec<TranslationWithAlternatives> {
+    plan.inputs
+        .iter()
+        .zip(inputs.iter())
+        .map(|(input, original)| {
+            if input.range.is_empty() {
+                return TranslationWithAlternatives {
+                    source_text: original.clone(),
+                    translated_text: String::new(),
+                    alternatives: Vec::new(),
+                };
             }
-            let end = sentences.len();
-            input_meta.push(InputPieces {
-                range: start..end,
-                src_char_offsets,
-            });
-        }
-        SplitPlan {
-            sentences,
-            inputs: input_meta,
-        }
-    }
+            let mut combined_target = String::new();
+            let mut alternatives = Vec::new();
+            let mut tgt_char_cursor: u64 = 0;
+            for (i, slimt_idx) in input.range.clone().enumerate() {
+                let res = &raw[slimt_idx];
+                if i > 0 {
+                    combined_target.push(' ');
+                    tgt_char_cursor += 1;
+                }
+                combined_target.push_str(&res.target);
+                for wa in &res.alternatives {
+                    alternatives.push(WordAlternatives {
+                        tgt_begin: tgt_char_cursor + wa.tgt_begin as u64,
+                        tgt_end: tgt_char_cursor + wa.tgt_end as u64,
+                        confidence: wa.confidence,
+                        options: wa
+                            .options
+                            .iter()
+                            .map(|o| WordAlternative {
+                                text: o.text.clone(),
+                                prob: o.prob,
+                            })
+                            .collect(),
+                    });
+                }
+                tgt_char_cursor += res.target.chars().count() as u64;
+            }
+            TranslationWithAlternatives {
+                source_text: original.clone(),
+                translated_text: combined_target,
+                alternatives,
+            }
+        })
+        .collect()
+}
 
-    fn recombine_strings(&self, translated: &[String]) -> Vec<String> {
-        self.inputs
-            .iter()
-            .map(|input| {
-                if input.range.is_empty() {
-                    return String::new();
-                }
-                translated[input.range.clone()].join(" ")
+fn aligned_sentence(raw: SlimtTranslationWithAlignment) -> AlignedSentence {
+    AlignedSentence {
+        target: raw.target,
+        alignments: raw
+            .alignments
+            .into_iter()
+            .map(|a| TokenAlignment {
+                src_begin: a.src_begin as u64,
+                src_end: a.src_end as u64,
+                tgt_begin: a.tgt_begin as u64,
+                tgt_end: a.tgt_end as u64,
             })
-            .collect()
-    }
-
-    fn recombine_with_alignment(
-        &self,
-        inputs: &[String],
-        raw: Vec<SlimtTranslationWithAlignment>,
-    ) -> Vec<TranslationWithAlignment> {
-        self.inputs
-            .iter()
-            .zip(inputs.iter())
-            .map(|(input, original)| {
-                if input.range.is_empty() {
-                    return TranslationWithAlignment {
-                        source_text: original.clone(),
-                        translated_text: String::new(),
-                        alignments: Vec::new(),
-                    };
-                }
-                let mut combined_target = String::new();
-                let mut alignments = Vec::new();
-                let mut tgt_char_cursor: u64 = 0;
-                for (i, slimt_idx) in input.range.clone().enumerate() {
-                    let res = &raw[slimt_idx];
-                    let src_offset = input.src_char_offsets[i];
-                    if i > 0 {
-                        // Insert a single space between sentences in the
-                        // combined target to match `recombine_strings`.
-                        // The space char is "owned" by no alignment; the
-                        // HTML pipeline's gap-fill uses neighbouring
-                        // alignments to attribute it.
-                        combined_target.push(' ');
-                        tgt_char_cursor += 1;
-                    }
-                    combined_target.push_str(&res.target);
-                    for a in &res.alignments {
-                        alignments.push(TokenAlignment {
-                            src_begin: src_offset + a.src_begin as u64,
-                            src_end: src_offset + a.src_end as u64,
-                            tgt_begin: tgt_char_cursor + a.tgt_begin as u64,
-                            tgt_end: tgt_char_cursor + a.tgt_end as u64,
-                        });
-                    }
-                    tgt_char_cursor += res.target.chars().count() as u64;
-                }
-                TranslationWithAlignment {
-                    source_text: original.clone(),
-                    translated_text: combined_target,
-                    alignments,
-                }
-            })
-            .collect()
-    }
-
-    fn recombine_with_alternatives(
-        &self,
-        inputs: &[String],
-        raw: Vec<SlimtTranslationWithAlternatives>,
-    ) -> Vec<TranslationWithAlternatives> {
-        self.inputs
-            .iter()
-            .zip(inputs.iter())
-            .map(|(input, original)| {
-                if input.range.is_empty() {
-                    return TranslationWithAlternatives {
-                        source_text: original.clone(),
-                        translated_text: String::new(),
-                        alternatives: Vec::new(),
-                    };
-                }
-                let mut combined_target = String::new();
-                let mut alternatives = Vec::new();
-                let mut tgt_char_cursor: u64 = 0;
-                for (i, slimt_idx) in input.range.clone().enumerate() {
-                    let res = &raw[slimt_idx];
-                    if i > 0 {
-                        combined_target.push(' ');
-                        tgt_char_cursor += 1;
-                    }
-                    combined_target.push_str(&res.target);
-                    for wa in &res.alternatives {
-                        alternatives.push(WordAlternatives {
-                            tgt_begin: tgt_char_cursor + wa.tgt_begin as u64,
-                            tgt_end: tgt_char_cursor + wa.tgt_end as u64,
-                            confidence: wa.confidence,
-                            options: wa
-                                .options
-                                .iter()
-                                .map(|o| WordAlternative {
-                                    text: o.text.clone(),
-                                    prob: o.prob,
-                                })
-                                .collect(),
-                        });
-                    }
-                    tgt_char_cursor += res.target.chars().count() as u64;
-                }
-                TranslationWithAlternatives {
-                    source_text: original.clone(),
-                    translated_text: combined_target,
-                    alternatives,
-                }
-            })
-            .collect()
+            .collect(),
     }
 }
 

@@ -70,6 +70,10 @@ pub enum FileRole {
     Vocab,
     Vad,
     LanguageIdentifier,
+    SharedCore,
+    LanguageEmbedding,
+    Encoder,
+    Decoder,
     Other(String),
 }
 
@@ -89,6 +93,10 @@ impl FileRole {
             "vocab" => Self::Vocab,
             "vad" => Self::Vad,
             "languageIdentifier" => Self::LanguageIdentifier,
+            "sharedCore" => Self::SharedCore,
+            "languageEmbedding" => Self::LanguageEmbedding,
+            "encoder" => Self::Encoder,
+            "decoder" => Self::Decoder,
             other => Self::Other(other.to_string()),
         }
     }
@@ -108,6 +116,10 @@ impl FileRole {
             Self::Vocab => "vocab",
             Self::Vad => "vad",
             Self::LanguageIdentifier => "languageIdentifier",
+            Self::SharedCore => "sharedCore",
+            Self::LanguageEmbedding => "languageEmbedding",
+            Self::Encoder => "encoder",
+            Self::Decoder => "decoder",
             Self::Other(value) => value,
         }
     }
@@ -172,6 +184,7 @@ impl PackRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PackKind {
     Translation(TranslationPack),
+    TinyTranslateComponent(TinyTranslateComponent),
     Ocr(OcrPack),
     Tts(TtsPack),
     Dictionary(DictionaryPack),
@@ -184,6 +197,48 @@ pub struct TranslationPack {
     pub from: String,
     pub to: String,
     pub experimental: bool,
+    pub engine: TranslationEngineKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TranslationEngineKind {
+    Slimt,
+    TinyTranslate,
+}
+
+impl TranslationEngineKind {
+    pub fn from_wire(value: &str) -> Option<Self> {
+        match value {
+            "slimt" => Some(Self::Slimt),
+            "tinytranslate" => Some(Self::TinyTranslate),
+            _ => None,
+        }
+    }
+}
+
+/// tinytranslate directions share files with each other, so the files live in
+/// packs the directions depend on: listing them per direction would keep a
+/// shared file on disk forever, as every sibling direction would claim it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TinyTranslateComponent {
+    Core,
+    Language(LanguageCode),
+}
+
+/// The on-disk files that run one translation direction, by engine.
+#[derive(Debug, Clone)]
+pub enum TranslationFiles {
+    Slimt(LanguageDirection),
+    TinyTranslate(TinyTranslateDirection),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TinyTranslateDirection {
+    pub core_install_path: String,
+    pub src_embedding_install_path: String,
+    pub src_encoder_install_path: String,
+    pub tgt_embedding_install_path: String,
+    pub tgt_decoder_install_path: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -777,10 +832,24 @@ impl LanguageCatalog {
     }
 
     pub fn translation_size_bytes_for_language(&self, language_code: &LanguageCode) -> u64 {
+        // Both directions can depend on the same packs, which are only stored once.
+        self.preferred_files_in_dependency_closure(
+            self.root_pack_ids_for_feature(language_code, LanguageFeature::Translation)
+                .iter()
+                .map(String::as_str),
+        )
+        .into_iter()
+        .map(|file| file.size_bytes)
+        .sum()
+    }
+
+    pub fn has_experimental_translation(&self, language_code: &LanguageCode) -> bool {
         self.root_pack_ids_for_feature(language_code, LanguageFeature::Translation)
             .iter()
-            .map(|pack_id| self.pack_size_bytes(pack_id))
-            .sum()
+            .filter_map(|pack_id| self.pack(pack_id))
+            .any(|pack| {
+                matches!(&pack.kind, PackKind::Translation(direction) if direction.experimental)
+            })
     }
 
     pub fn pack_size_bytes(&self, pack_id: &str) -> u64 {
@@ -804,7 +873,7 @@ impl LanguageCatalog {
         to_can_be_source && from_can_be_target
     }
 
-    pub(crate) fn root_pack_ids_for_feature(
+    pub fn root_pack_ids_for_feature(
         &self,
         language_code: &LanguageCode,
         feature: LanguageFeature,
