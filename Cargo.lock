@@ -693,6 +693,7 @@ dependencies = [
 [[package]]
 name = "espeak-rs"
 version = "0.1.9"
+source = "git+https://github.com/DavidVentura/piper-rs#3cf4219cc85c70c9aa52ce05a7eb42fb78284ae3"
 dependencies = [
  "espeak-rs-sys",
 ]
@@ -700,6 +701,7 @@ dependencies = [
 [[package]]
 name = "espeak-rs-sys"
 version = "0.1.9"
+source = "git+https://github.com/DavidVentura/piper-rs#3cf4219cc85c70c9aa52ce05a7eb42fb78284ae3"
 dependencies = [
  "bindgen 0.69.5",
  "cmake",
@@ -2266,6 +2268,7 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 [[package]]
 name = "piper-rs"
 version = "0.1.9"
+source = "git+https://github.com/DavidVentura/piper-rs#3cf4219cc85c70c9aa52ce05a7eb42fb78284ae3"
 dependencies = [
  "espeak-rs",
  "fst",
@@ -3061,7 +3064,7 @@ dependencies = [
 [[package]]
 name = "tarkka"
 version = "0.1.0"
-source = "git+https://github.com/DavidVentura/tarkka#cb7e884eeeb732f06a79a0fdb1282c0aa2d28dd0"
+source = "git+https://github.com/DavidVentura/tarkka#999d18210da8e33fa0727f9bdc8379a3893615a3"
 dependencies = [
  "itertools 0.14.0",
  "tarkka_derive",
@@ -3072,7 +3075,7 @@ dependencies = [
 [[package]]
 name = "tarkka_derive"
 version = "0.1.0"
-source = "git+https://github.com/DavidVentura/tarkka#cb7e884eeeb732f06a79a0fdb1282c0aa2d28dd0"
+source = "git+https://github.com/DavidVentura/tarkka#999d18210da8e33fa0727f9bdc8379a3893615a3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3203,6 +3206,7 @@ dependencies = [
 [[package]]
 name = "tinytranslate"
 version = "0.2.0"
+source = "git+https://github.com/DavidVentura/tinytranslate#9ec7e0cc29916f39c1eaf2cd3dd646b0a624578e"
 
 [[package]]
 name = "tinyvec"

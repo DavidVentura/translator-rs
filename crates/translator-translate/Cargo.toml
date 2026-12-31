@@ -11,7 +11,7 @@ path = "src/lib.rs"
 [dependencies]
 translator-core = { path = "../translator-core", features = ["script-from-unicode"] }
 slimt-sys = { git = "https://github.com/DavidVentura/slimt-sys" }
-tinytranslate = { path = "../../../tinytranslate", optional = true }
+tinytranslate = { git = "https://github.com/DavidVentura/tinytranslate", optional = true }
 cld2 = { git = "https://github.com/DavidVentura/rust-cld2" }
 encoding_rs = "0.8"
 regex = "1"
