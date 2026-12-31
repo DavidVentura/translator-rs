@@ -392,6 +392,25 @@ fn evict_makes_key_unusable_then_reload_works_again() {
 }
 
 #[test]
+fn a_reloaded_model_translates_like_the_first_one() {
+    let install = common::Install::new("reloaded_model", &["translate-es-en"]);
+    let paths = paths_for(&install, "esen");
+    let mut engine = BergamotEngine::new();
+    let mut load_and_translate = || {
+        engine.evict("es-en");
+        engine.load_model_into_cache(&paths, "es-en").expect("load");
+        engine
+            .translate_multiple(&["El gato come pescado.".to_string()], "es-en")
+            .expect("translate")
+    };
+
+    let first = load_and_translate();
+    for _ in 0..10 {
+        assert_eq!(load_and_translate(), first);
+    }
+}
+
+#[test]
 fn evict_unmaps_the_model_file() {
     // Verify slimt actually releases the mmap when we drop the SlimtModel.
     // Inspect /proc/self/maps for the model file path before/after evict.

@@ -2950,7 +2950,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 [[package]]
 name = "slimt-sys"
 version = "0.1.0"
-source = "git+https://github.com/DavidVentura/slimt-sys#06e2c0006e71f66df99ba6409ad3f3e2bbcdcbfe"
+source = "git+https://github.com/DavidVentura/slimt-sys#22f29e632f1b84c891ae5358d77a3f1bdb982a7f"
 dependencies = [
  "cmake",
 ]
