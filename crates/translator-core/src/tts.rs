@@ -32,6 +32,7 @@ pub enum TtsEngine {
     GlowTtsHifigan,
     SherpaVits,
     KokoroMnn,
+    Silero,
 }
 
 impl TtsEngine {
@@ -45,6 +46,7 @@ impl TtsEngine {
             "glowtts_hifigan" => Self::GlowTtsHifigan,
             "sherpa_vits" => Self::SherpaVits,
             "kokoro_mnn" => Self::KokoroMnn,
+            "silero" => Self::Silero,
             _ => return None,
         })
     }
@@ -59,6 +61,7 @@ impl TtsEngine {
             Self::GlowTtsHifigan => "glowtts_hifigan",
             Self::SherpaVits => "sherpa_vits",
             Self::KokoroMnn => "kokoro_mnn",
+            Self::Silero => "silero",
         }
     }
 

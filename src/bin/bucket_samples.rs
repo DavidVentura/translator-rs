@@ -7,7 +7,7 @@ use std::thread;
 
 use piper_rs::{
     CoquiVitsModel, CotoviaVitsModel, Espeak, GlowTtsHifiganModel, KokoroLanguage, KokoroMnnModel,
-    MmsModel, PiperModel, SherpaVitsModel,
+    MmsModel, PiperModel, SherpaVitsModel, SileroModel,
 };
 use serde::Deserialize;
 use translator::tts::{
@@ -466,6 +466,7 @@ fn synthesize_pack_sample(
         TtsEngine::GlowTtsHifigan => {
             synthesize_glowtts_hifigan(pack_key, catalog, bucket_dir, text)?
         }
+        TtsEngine::Silero => synthesize_silero(pack_key, pack, catalog, bucket_dir, text)?,
         TtsEngine::SherpaVits => synthesize_sherpa(pack_key, catalog, bucket_dir, text)?,
         TtsEngine::KokoroMnn => {
             synthesize_kokoro_mnn(pack_key, pack, catalog, espeak, bucket_dir, text)?
@@ -700,6 +701,48 @@ fn synthesize_mms(
             model.synthesize(content, None, None)
         }
         .map_err(|err| format!("Failed to synthesize MMS voice `{pack_key}`: {err}"))
+    })
+}
+
+fn synthesize_silero(
+    pack_key: &str,
+    pack: &Pack,
+    catalog: &Catalog,
+    bucket_dir: &Path,
+    text: &str,
+) -> Result<(Vec<f32>, u32), String> {
+    let find = |name: &'static str| {
+        find_file_path(pack_key, catalog, bucket_dir, move |file| file.name == name)
+    };
+    let language = pack
+        .language
+        .as_deref()
+        .ok_or_else(|| format!("Pack `{pack_key}` is missing `language`"))?;
+    let mut model = SileroModel::new(
+        &find("silero.mnn")?,
+        &find("vocoder.mnn")?,
+        &find("silero.json")?,
+        language,
+        &sample_inference(2),
+    )
+    .map_err(|err| format!("Failed to load Silero model `{pack_key}`: {err}"))?;
+    let speaker_id = model
+        .voices()
+        .map(|voices| resolve_speaker_id(pack_key, pack, voices))
+        .transpose()?
+        .flatten();
+    let plan = plan_for_text("Silero", pack_key, BoundaryPauses::NONE, text, |t| {
+        model
+            .phonemize(t)
+            .map_err(|err| format!("Failed to phonemize Silero voice `{pack_key}`: {err}"))
+    })?;
+    synthesize_plan(plan, |content, is_phonemes| {
+        if is_phonemes {
+            model.synthesize_phonemes(content, speaker_id, None)
+        } else {
+            model.synthesize(content, speaker_id, None)
+        }
+        .map_err(|err| format!("Failed to synthesize Silero voice `{pack_key}`: {err}"))
     })
 }
 

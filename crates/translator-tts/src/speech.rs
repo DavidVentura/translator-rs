@@ -8,6 +8,7 @@ use mnn_sys::{InferenceConfig, MemoryMode, PowerMode};
 use piper_rs::{
     BoundaryAfter, CoquiVitsModel, CotoviaVitsModel, Espeak, GlowTtsHifiganModel, KokoroLanguage,
     KokoroMnnModel, MmsModel, PhonemeChunk as PiperPhonemeChunk, PiperModel, SherpaVitsModel,
+    SileroModel,
 };
 use translator_core::api::{LanguageCode, TranslatorError, VoiceName};
 use translator_core::catalog::{CatalogSnapshot, ResolvedTtsVoiceFiles};
@@ -77,6 +78,7 @@ enum SpeechModel {
     CotoviaVits(CotoviaVitsModel),
     SherpaVits(SherpaVitsModel),
     GlowTtsHifigan(GlowTtsHifiganModel),
+    Silero(SileroModel),
 }
 
 /// Every file a voice loads from, resolved out of the catalog. They travel as
@@ -183,6 +185,15 @@ fn available_voices(model: &SpeechModel) -> Vec<(String, i64)> {
             })
             .unwrap_or_default(),
         SpeechModel::CotoviaVits(model) => model
+            .voices()
+            .map(|voices| {
+                voices
+                    .iter()
+                    .map(|(name, id)| (name.clone(), *id))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
+        SpeechModel::Silero(model) => model
             .voices()
             .map(|voices| {
                 voices
@@ -531,6 +542,20 @@ fn load_speech_model(
             .map(SpeechModel::GlowTtsHifigan)
             .map_err(|err| format!("Failed to load GlowTTS + HiFiGAN voice: {err}"))
         }
+        TtsEngine::Silero => {
+            let vocoder = vocoder
+                .as_ref()
+                .ok_or_else(|| format!("Missing vocoder path for TTS engine `{engine}`"))?;
+            SileroModel::new(
+                Path::new(model_path),
+                Path::new(vocoder),
+                Path::new(aux_path),
+                language_code,
+                &config,
+            )
+            .map(SpeechModel::Silero)
+            .map_err(|err| format!("Failed to load Silero voice: {err}"))
+        }
         TtsEngine::SherpaVits => {
             SherpaVitsModel::new(Path::new(model_path), Path::new(aux_path), &config)
                 .map(SpeechModel::SherpaVits)
@@ -708,6 +733,9 @@ fn phonemize(
         SpeechModel::SherpaVits(model) => model
             .phonemize(text)
             .map_err(|err| format!("Speech synthesis failed: {err}")),
+        SpeechModel::Silero(model) => model
+            .phonemize(text)
+            .map_err(|err| format!("Speech synthesis failed: {err}")),
         SpeechModel::GlowTtsHifigan(model) => model
             .phonemize(text)
             .map_err(|err| format!("Speech synthesis failed: {err}")),
@@ -750,6 +778,9 @@ fn synthesize(
             model.synthesize_phonemes(content, effective_speaker_id, speed)
         }
         SpeechModel::SherpaVits(model) => {
+            model.synthesize_phonemes(content, effective_speaker_id, speed)
+        }
+        SpeechModel::Silero(model) => {
             model.synthesize_phonemes(content, effective_speaker_id, speed)
         }
         SpeechModel::GlowTtsHifigan(model) => {
