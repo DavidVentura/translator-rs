@@ -96,7 +96,7 @@ def call_codex(model: str, system: str, prompt: str, effort: str) -> dict:
         "-c", f'model_reasoning_effort="{effort}"',
         # Pinned rather than inherited: a data run must not change behaviour
         # because the operator's ~/.codex/config.toml differs or was edited.
-        "-c", 'service_tier="default"', "-c", "fast_default_opt_out=true",
+        "-c", 'service_tier="default"',
         "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral",
         "--cd", str(workdir), "--json", f"{system}\n\n{prompt}",
     ]
