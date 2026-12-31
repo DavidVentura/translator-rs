@@ -1,85 +1,61 @@
-//! Smoke test for English → Spanish ODT translation.
-//!
-//! Reads every `.odt` fixture in `files/odt` and writes translated packages to
-//! `smoke-out/odt/<input file name>`.
+//! Translates an ODT package with a real model.
 
-use std::env;
-use std::fs;
-use std::path::{Path, PathBuf};
+mod common;
 
+use std::io::{Cursor, Read, Write};
+
+use translator::LanguageCode;
 use translator::odt::translate_odt;
-use translator::{FsPackInstallChecker, LanguageCode, TranslatorSession};
+use zip::write::SimpleFileOptions;
+use zip::{ZipArchive, ZipWriter};
 
-#[test]
-fn smoke_translate_fixture_odts_en_to_es() {
-    let input_dir = Path::new("files/odt");
-    let output_dir = Path::new("smoke-out/odt");
-    let bucket = env::var("ODT_SMOKE_BUCKET_DIR")
-        .or_else(|_| env::var("PDF_SMOKE_BUCKET_DIR"))
-        .unwrap_or_else(|_| ".test-assets/install".to_string());
-    let source_lang = env::var("ODT_SMOKE_SOURCE_LANG").unwrap_or_else(|_| "en".to_string());
-    let target_lang = env::var("ODT_SMOKE_TARGET_LANG").unwrap_or_else(|_| "es".to_string());
+const MIMETYPE: &str = "application/vnd.oasis.opendocument.text";
 
-    let mut inputs = fs::read_dir(input_dir)
-        .expect("read files/odt")
-        .map(|entry| entry.expect("read files/odt entry").path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "odt"))
-        .collect::<Vec<_>>();
-    inputs.sort();
-
-    assert_eq!(inputs.len(), 4, "expected exactly 4 ODT fixtures");
-    fs::create_dir_all(output_dir).expect("create smoke-out/odt");
-
-    let bucket_path = PathBuf::from(&bucket);
-    let catalog_path = bucket_path.join("index.json");
-    let bundled_json = fs::read_to_string(&catalog_path).unwrap_or_else(|err| {
-        panic!("read catalog {}: {err}", catalog_path.display());
-    });
-    let checker = FsPackInstallChecker::new(&bucket);
-    let session = TranslatorSession::open(
-        &bundled_json,
-        None,
-        bucket.clone(),
-        &checker,
-        translator::cpu::read_cpu_topology().expect("read cpu topology"),
-    )
-    .expect("open TranslatorSession");
-    let available_langs: Vec<LanguageCode> = session
-        .language_overview()
-        .into_iter()
-        .map(|row| LanguageCode::new(row.language.code))
-        .collect();
-
-    for input in inputs {
-        let bytes = fs::read(&input).unwrap_or_else(|err| {
-            panic!("read {}: {err}", input.display());
-        });
-        let translated = translate_odt(
-            &session,
-            &bytes,
-            Some(&source_lang),
-            &target_lang,
-            &available_langs,
-        )
-        .unwrap_or_else(|err| {
-            panic!("translate {}: {err}", input.display());
-        });
-        assert!(
-            !translated.is_empty(),
-            "{} translated to empty output",
-            input.display()
-        );
-
-        let out_path = output_dir.join(file_name(&input));
-        fs::write(&out_path, translated).unwrap_or_else(|err| {
-            panic!("write {}: {err}", out_path.display());
-        });
-        eprintln!("[odt_smoke] wrote {}", out_path.display());
+fn odt(body: &str) -> Vec<u8> {
+    let content = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.3"><office:body><office:text>{body}</office:text></office:body></office:document-content>"#
+    );
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, data) in [("mimetype", MIMETYPE), ("content.xml", &content)] {
+        zip.start_file(name, stored).expect("start entry");
+        zip.write_all(data.as_bytes()).expect("write entry");
     }
+    zip.finish().expect("finish package").into_inner()
 }
 
-fn file_name(path: &Path) -> PathBuf {
-    path.file_name()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| panic!("missing file name for {}", path.display()))
+fn entry(package: &[u8], name: &str) -> String {
+    let mut archive = ZipArchive::new(Cursor::new(package)).expect("output is a zip");
+    let mut text = String::new();
+    archive
+        .by_name(name)
+        .expect("entry exists")
+        .read_to_string(&mut text)
+        .expect("entry is text");
+    text
+}
+
+#[test]
+fn translates_paragraphs_and_keeps_the_package() {
+    let install = common::Install::new("odt", &["translate-en-es"]);
+    let session = install.session();
+    let languages: Vec<_> = ["en", "es"]
+        .into_iter()
+        .map(|code| {
+            session
+                .scripted_language(&LanguageCode::from(code))
+                .expect("language is in the catalog")
+        })
+        .collect();
+    let input = odt(
+        r#"<text:h text:outline-level="1">The garden</text:h><text:p>The cat eats fish in the garden.</text:p>"#,
+    );
+
+    let output = translate_odt(&session, &input, Some("en"), "es", &languages).expect("translate");
+
+    assert_eq!(entry(&output, "mimetype"), MIMETYPE);
+    let content = entry(&output, "content.xml");
+    assert!(content.contains("gato"), "{content}");
+    assert!(content.contains("<text:h"), "{content}");
+    assert!(!content.contains("The cat"), "{content}");
 }

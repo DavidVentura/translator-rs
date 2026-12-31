@@ -760,7 +760,6 @@ fn run(cli: Cli) -> Result<(), String> {
         .map_err(|e| format!("failed to open {}: {e}", cli.input.display()))?;
     let image = cli.rotate.apply(image);
     let rgba = image.to_rgba8();
-    let gray = image.to_luma8();
     println!(
         "loaded {} ({}x{})",
         cli.input.display(),
@@ -955,7 +954,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 save_png(&canvas, &cli.out_dir.join("box_heights.png"))?;
                 let engine = engine.as_ref().expect("engine for box heights");
-                let lines = recognize(engine, &image, &gray, &boxes, cli.script, true)
+                let lines = recognize(engine, &image, &boxes, cli.script, true)
                     .map_err(|e| format!("recognize: {e:?}"))?;
                 let mut csv = String::from("cx,cy,width,tight_h,inflated_h,ratio,angle_deg,text\n");
                 for (b, line) in boxes.iter().zip(lines.iter()) {
@@ -988,7 +987,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         None,
                         translator::ppocr::InkChannelOrder::Rgb,
                     );
-                    let lines = recognize(engine, &image, &gray, &boxes, cli.script, true)
+                    let lines = recognize(engine, &image, &boxes, cli.script, true)
                         .map_err(|e| format!("recognize: {e:?}"))?;
                     let mut canvas = rgba.clone();
                     let scale = PxScale::from(20.0);
@@ -1098,7 +1097,7 @@ fn run(cli: Cli) -> Result<(), String> {
             Stage::RecognizeDeskew | Stage::RecognizeNoDeskew => {
                 let deskew = stage == Stage::RecognizeDeskew;
                 let engine = engine.as_ref().expect("engine for recognition");
-                let lines = recognize(engine, &image, &gray, &boxes, cli.script, deskew)
+                let lines = recognize(engine, &image, &boxes, cli.script, deskew)
                     .map_err(|e| format!("recognize: {e:?}"))?;
                 let canvas = draw_recognition(&rgba, &boxes, &lines, &font);
                 save_png(&canvas, &cli.out_dir.join(format!("{}.png", stage.slug())))?;
@@ -1373,7 +1372,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     println!("  wrote ink-raw.png / ink-core.png / ink-erase.png / ink-color.png");
                     // Label each box's fg with its recognised text (so STRONGER etc. are findable);
                     // match recognised lines to boxes by rect-centre proximity.
-                    let rec_lines = recognize(engine, &image, &gray, &boxes, cli.script, true)
+                    let rec_lines = recognize(engine, &image, &boxes, cli.script, true)
                         .unwrap_or_default();
                     let text_for = |bi: usize| -> String {
                         if bi >= boxes.len() {
@@ -1497,7 +1496,7 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Stage::Rewrite => {
                 let engine = engine.as_ref().expect("engine for rewrite");
-                run_rewrite_stage(engine, &image, &gray, &boxes, &cli, &font)?;
+                run_rewrite_stage(engine, &image, &boxes, &cli, &font)?;
             }
             Stage::Dewarp | Stage::Corners => {
                 run_docaligner_stage(stage, &cli, &rgba, &font, t, engine.as_ref(), &mut index)?;
@@ -1519,7 +1518,6 @@ fn run(cli: Cli) -> Result<(), String> {
 fn recognize(
     engine: &PpocrEngine,
     image: &DynamicImage,
-    gray: &GrayImage,
     boxes: &[DetectedTextBox],
     script: PpocrScript,
     deskew: bool,
@@ -1585,12 +1583,11 @@ impl FontProvider for VizFonts {
 fn run_rewrite_stage(
     engine: &PpocrEngine,
     image: &DynamicImage,
-    gray: &GrayImage,
     boxes: &[DetectedTextBox],
     cli: &Cli,
     font: &FontRef,
 ) -> Result<(), String> {
-    let lines = recognize(engine, image, gray, boxes, cli.script, true)
+    let lines = recognize(engine, image, boxes, cli.script, true)
         .map_err(|e| format!("recognize: {e:?}"))?;
     let is_cjk = cli.script == PpocrScript::Cj;
 
@@ -1898,12 +1895,11 @@ fn run_docaligner_stage(
             // and overlay the result, so the dewarp's effect on OCR is visible.
             if let Some(engine) = engine {
                 let warped_dyn = DynamicImage::ImageRgba8(img.clone());
-                let gray = warped_dyn.to_luma8();
                 let mut wboxes = engine
                     .detect_only_image(&warped_dyn, PpocrProfile::Still)
                     .map_err(|e| format!("dewarp detect: {e:?}"))?;
                 wboxes.sort_by(|a, b| (a.rect.top, a.rect.left).cmp(&(b.rect.top, b.rect.left)));
-                let lines = recognize(engine, &warped_dyn, &gray, &wboxes, cli.script, true)
+                let lines = recognize(engine, &warped_dyn, &wboxes, cli.script, true)
                     .map_err(|e| format!("dewarp recognize: {e:?}"))?;
                 let rec = draw_recognition(&img, &wboxes, &lines, font);
                 save_png(&rec, &cli.out_dir.join("dewarp-rec.png"))?;

@@ -11,12 +11,12 @@
 //!
 //! Dumps every rotated image and recognised text to `smoke-out/ppocr-orient/`
 //! for visual / log debugging when the assertion fails.
-//!
-//! Skips when the bucket models or the DejaVu font are missing.
 
 #![cfg(all(feature = "ppocr", feature = "planar-tracker"))]
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::Path;
 
 use ab_glyph::{FontArc, PxScale};
 use image::{DynamicImage, Rgba, RgbaImage};
@@ -27,7 +27,6 @@ use translator::ppocr::{PpocrEngine, PpocrProfile, PpocrRecognizerSpec};
 use translator::{DetectedTextBox, PpocrScript};
 use translator_ocr::orientation::estimate_canonical_quadrant;
 
-const MODEL_DIR: &str = "/home/david/AndroidStudioProjects/bucket/ocr/1/PP-OCRv5";
 const FONT_PATH: &str = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
 const DUMP_DIR: &str = "smoke-out/ppocr-orient";
 
@@ -37,17 +36,11 @@ const LINES: &[&str] = &["DESIGNING DATA", "INTENSIVE", "APPLICATIONS"];
 fn estimator_and_dewarp_handle_all_four_rotations() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let Some((det, rec, keys, textline_ori)) = ppocr_paths() else {
-        eprintln!("PPOCR bucket files missing under {MODEL_DIR}; skipping");
-        return;
-    };
-    let font_bytes = match std::fs::read(FONT_PATH) {
-        Ok(b) => b,
-        Err(_) => {
-            eprintln!("font {FONT_PATH} missing; skipping");
-            return;
-        }
-    };
+    let det = common::ocr_model("PP-OCRv5_mobile_det.mnn");
+    let rec = common::ocr_model("latin_PP-OCRv5_mobile_rec_infer.mnn");
+    let keys = common::ocr_model("latin_PP-OCRv5_keys.txt");
+    let textline_ori = common::ocr_model("textline_ori_x0_25_wq8.mnn");
+    let font_bytes = std::fs::read(FONT_PATH).expect("read font");
     let font = FontArc::try_from_vec(font_bytes).expect("parse font");
 
     std::fs::create_dir_all(DUMP_DIR).expect("create dump dir");
@@ -186,30 +179,4 @@ fn render_text(font: &FontArc, lines: &[&str]) -> RgbaImage {
         draw_text_mut(&mut img, fg, pad_x, y, scale, font, line);
     }
     img
-}
-
-fn ppocr_paths() -> Option<(PathBuf, PathBuf, PathBuf, PathBuf)> {
-    let det = env_path("OCR_ORIENT_DET")
-        .unwrap_or_else(|| Path::new(MODEL_DIR).join("PP-OCRv5_mobile_det.mnn"));
-    let rec = env_path("OCR_ORIENT_REC")
-        .unwrap_or_else(|| Path::new(MODEL_DIR).join("latin_PP-OCRv5_mobile_rec_infer.mnn"));
-    let keys = env_path("OCR_ORIENT_KEYS")
-        .unwrap_or_else(|| Path::new(MODEL_DIR).join("latin_PP-OCRv5_keys.txt"));
-    let textline_ori = env_path("OCR_ORIENT_TEXTLINE")
-        .unwrap_or_else(|| Path::new(MODEL_DIR).join("textline_ori_x0_25_wq8.mnn"));
-    if det.exists() && rec.exists() && keys.exists() && textline_ori.exists() {
-        Some((det, rec, keys, textline_ori))
-    } else {
-        None
-    }
-}
-
-fn env_path(key: &str) -> Option<PathBuf> {
-    let raw = std::env::var(key).ok()?;
-    if let Some(rest) = raw.strip_prefix("~/") {
-        let home = std::env::var("HOME").ok()?;
-        Some(PathBuf::from(home).join(rest))
-    } else {
-        Some(PathBuf::from(raw))
-    }
 }

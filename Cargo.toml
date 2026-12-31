@@ -57,11 +57,6 @@ path = "src/bin/ink_bench.rs"
 required-features = ["ppocr"]
 
 [[bin]]
-name = "dump_det_boxes"
-path = "src/bin/dump_det_boxes.rs"
-required-features = ["ppocr"]
-
-[[bin]]
 name = "golden_eval"
 path = "src/bin/golden_eval.rs"
 required-features = ["ppocr"]
@@ -146,7 +141,6 @@ subsetter = { version = "0.2", optional = true, default-features = false }
 rustybuzz = { version = "0.20", optional = true, default-features = false, features = ["std"] }
 unicode-bidi = { version = "0.3", optional = true, default-features = false, features = ["std", "hardcoded-data"] }
 unicode-script = { version = "0.5", optional = true, default-features = false }
-unicode-linebreak = { version = "0.1", optional = true }
 zeno = { version = "0.3", optional = true, default-features = false, features = ["std", "eval"] }
 image = { version = "0.25", optional = true, default-features = false, features = ["jpeg", "png"] }
 translator-align = { path = "crates/translator-align", optional = true }
@@ -161,9 +155,14 @@ rouille = { version = "3.6", optional = true, default-features = false }
 rand = { version = "0.8", optional = true }
 
 
+[[example]]
+name = "screen_monitor_replay"
+required-features = ["ppocr", "gpu"]
+
 [dev-dependencies]
 flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
 ab_glyph = "0.2"
 env_logger = "0.11"
 khronos-egl = { version = "6", features = ["dynamic"] }
@@ -217,21 +216,6 @@ path = "tests/odt_smoke.rs"
 required-features = ["odt"]
 
 [[test]]
-name = "doc_align_refine_visual"
-path = "tests/doc_align/refine_visual.rs"
-required-features = ["doc-align"]
-
-[[test]]
-name = "ppocr_tilt_dump"
-path = "tests/ppocr_tilt_dump.rs"
-required-features = ["ppocr"]
-
-[[test]]
-name = "ppocr_color_matting"
-path = "tests/ppocr_color_matting.rs"
-required-features = ["ppocr"]
-
-[[test]]
 name = "planar_tracker_synthetic"
 path = "tests/planar_tracker_synthetic.rs"
 required-features = ["planar-tracker"]
@@ -254,3 +238,9 @@ required-features = ["planar-tracker"]
 name = "ppocr_textline_orientation"
 path = "tests/ppocr_textline_orientation.rs"
 required-features = ["ppocr", "planar-tracker"]
+
+[profile.dev.package.tinyasr]
+opt-level = 3
+
+[profile.dev.package.tinytranslate]
+opt-level = 3

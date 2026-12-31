@@ -11,12 +11,13 @@
 //!     confirms the text genuinely changed.
 //!
 //! Requires the PP-OCR model files and the fixture images — it hard-fails rather
-//! than skipping, so the test can't silently rot. Models are pinned; fixtures are
-//! repo-relative (set them up locally / in CI).
+//! than skipping, so the test can't silently rot.
 
 #![cfg(all(feature = "ppocr", feature = "gpu"))]
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::PathBuf;
 
 use glow::HasContext;
 use image::imageops::FilterType;
@@ -32,8 +33,6 @@ use translator::ppocr::{PpocrEngine, PpocrProfile, PpocrRecognizerSpec};
 use translator::screen_monitor::{FrameClassification, Lattice, MonitorConfig, ScreenMonitor};
 
 const DET_MAX_PIXELS: u32 = 1_000_000;
-const MODEL_DIR: &str = "/home/david/AndroidStudioProjects/bucket/ocr/1/PP-OCRv5";
-const FIXTURE_DIR: &str = "files/live-overlay";
 const LATTICE_SPACING: f32 = 5.0;
 const PILL_LUMA: u8 = 0; // opaque black pill, matching the screen overlay
 /// Luma distance from the box mean that marks a lattice hole as on-ink.
@@ -41,12 +40,9 @@ const INK_CONTRAST: f32 = 35.0;
 const PLATFORM_SURFACELESS_MESA: egl::Enum = 0x31DD;
 
 fn load_engine() -> PpocrEngine {
-    let det = Path::new(MODEL_DIR).join("PP-OCRv5_mobile_det.mnn");
-    let rec = Path::new(MODEL_DIR).join("latin_PP-OCRv5_mobile_rec_infer.mnn");
-    let keys = Path::new(MODEL_DIR).join("latin_PP-OCRv5_keys.txt");
-    for p in [&det, &rec, &keys] {
-        assert!(p.exists(), "required PP-OCR model missing: {}", p.display());
-    }
+    let det = common::ocr_model("PP-OCRv5_mobile_det.mnn");
+    let rec = common::ocr_model("latin_PP-OCRv5_mobile_rec_infer.mnn");
+    let keys = common::ocr_model("latin_PP-OCRv5_keys.txt");
     let spec = PpocrRecognizerSpec {
         script: PpocrScript::Latin,
         model_path: rec,
@@ -64,12 +60,7 @@ fn load_engine() -> PpocrEngine {
 }
 
 fn fixture(name: &str) -> RgbaImage {
-    let path = PathBuf::from(FIXTURE_DIR).join(name);
-    assert!(
-        path.exists(),
-        "required fixture missing: {}",
-        path.display()
-    );
+    let path = common::fixture(&format!("files/live-overlay/{name}"));
     ImageReader::open(&path)
         .expect("open fixture")
         .decode()

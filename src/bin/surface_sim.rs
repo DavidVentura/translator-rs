@@ -524,13 +524,13 @@ impl SimPipeline {
         // back through H⁻¹ into the anchor's canonical/surface coords
         // before feeding the surface map.
         if self.active_anchor.is_some() && self.session.should_refresh_now() {
-            self.run_detection_cycle(rgba, gray);
+            self.run_detection_cycle(rgba);
         }
 
         self.frame_idx += 1;
     }
 
-    fn run_detection_cycle(&mut self, rgba: &RgbaImage, _gray: &GrayImage) {
+    fn run_detection_cycle(&mut self, rgba: &RgbaImage) {
         let dynimg = DynamicImage::ImageRgba8(rgba.clone());
         let t = Instant::now();
         let detected = match self.ppocr.detect_only_image(&dynimg, PpocrProfile::Live) {
@@ -631,11 +631,9 @@ impl SimPipeline {
         let rec_indices: Vec<usize> = needing_rec[..take].iter().map(|(i, _)| *i).collect();
         let rec_boxes: Vec<_> = rec_indices.iter().map(|&i| detected[i].clone()).collect();
         let scripts: Vec<PpocrScript> = vec![PpocrScript::Latin; rec_boxes.len()];
-        let gray = rgba_to_gray(rgba);
         let t = Instant::now();
         let result = self.ppocr.recognize_text_in_boxes_image(
             &dynimg,
-            &gray,
             &rec_boxes,
             &scripts,
             PpocrProfile::Live,

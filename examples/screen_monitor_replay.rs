@@ -10,10 +10,11 @@
 //! writes an annotated `composite.mp4` + a per-frame `summary.jsonl` so the trip /
 //! hold / scroll decisions can be observed against the footage.
 //!
-//! Run (env-driven; a no-op skip when the clip env var is unset):
+//! Run:
 //!   SCREEN_VIDEO_MP4_FILE=text-screen-scroll.mp4 \
 //!   SCREEN_VIDEO_DUMP_DIR=smoke-out/screen-monitor/scroll \
-//!   cargo test --release --features ppocr,gpu --test screen_monitor_video_smoke -- --nocapture
+//!   SCREEN_MODEL_DIR=bucket/ocr/1/PP-OCRv5 \
+//!   cargo run --release --features ppocr,gpu --example screen_monitor_replay
 //!
 //! Fidelity boundary (see the plan): the full `monitor_screen_v2` is not host-drivable
 //! (it needs the async translate + GL-render worker), so this harness drives the real
@@ -23,8 +24,6 @@
 //! than dispatched async a few frames later; (2) a full-clear re-acquire rebuilds the
 //! box set rather than preserving unchanged boxes' baselines by content-hash the way
 //! `reconcile_boxes` does (targeted re-acquire still preserves survivors by position).
-
-#![cfg(all(feature = "ppocr", feature = "gpu"))]
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -62,7 +61,6 @@ const V2_PERIODIC_NS: i64 = 1_000_000_000;
 const V2_TRIP_COOLDOWN_NS: i64 = 100_000_000;
 const DET_MAX_PIXELS: u32 = 1_000_000;
 const DEFAULT_FPS: u32 = 30;
-const DEFAULT_MODEL_DIR: &str = "/home/david/AndroidStudioProjects/bucket/ocr/1/PP-OCRv5";
 const PLATFORM_SURFACELESS_MESA: egl::Enum = 0x31DD;
 
 /// Mirror of `live_screen::screen_monitor_config()` — the shipped tuning.
@@ -85,12 +83,8 @@ fn env_u32(key: &str) -> Option<u32> {
     std::env::var(key).ok().and_then(|v| v.parse().ok())
 }
 
-fn model_dir() -> PathBuf {
-    env_path("SCREEN_MODEL_DIR").unwrap_or_else(|| PathBuf::from(DEFAULT_MODEL_DIR))
-}
-
 fn load_engine() -> PpocrEngine {
-    let dir = model_dir();
+    let dir = env_path("SCREEN_MODEL_DIR").expect("set SCREEN_MODEL_DIR to the PP-OCR models");
     let det = dir.join("PP-OCRv5_mobile_det.mnn");
     let rec = dir.join("latin_PP-OCRv5_mobile_rec_infer.mnn");
     let keys = dir.join("latin_PP-OCRv5_keys.txt");
@@ -714,13 +708,9 @@ fn luma_of(rgba: &RgbaImage) -> GrayImage {
     g
 }
 
-#[test]
-fn screen_monitor_video_smoke() {
-    let _ = env_logger::builder().is_test(true).try_init();
-    let Some(clip) = env_path("SCREEN_VIDEO_MP4_FILE") else {
-        eprintln!("SCREEN_VIDEO_MP4_FILE unset — skipping screen_monitor_video_smoke");
-        return;
-    };
+fn main() {
+    env_logger::init();
+    let clip = env_path("SCREEN_VIDEO_MP4_FILE").expect("set SCREEN_VIDEO_MP4_FILE to a clip");
     let fps = env_u32("SCREEN_VIDEO_FPS").unwrap_or(DEFAULT_FPS);
     let interval_ns = 1_000_000_000i64 / fps.max(1) as i64;
     let max_frames = env_u32("SCREEN_VIDEO_MAX_FRAMES").map(|v| v as usize);

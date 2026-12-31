@@ -14,7 +14,6 @@ ttf-parser = { version = "0.25", default-features = false, features = ["std", "o
 rustybuzz = { version = "0.20", default-features = false, features = ["std"] }
 unicode-bidi = { version = "0.3", default-features = false, features = ["std", "hardcoded-data"] }
 unicode-script = { version = "0.5", default-features = false }
-unicode-linebreak = "0.1"
 zeno = { version = "0.3", default-features = false, features = ["std", "eval"] }
 uniffi = { version = "0.31", optional = true, default-features = false }
 

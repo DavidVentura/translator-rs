@@ -8,34 +8,20 @@
 //! off each end; rebuilding each line's box from its ink matte (see
 //! `LineMetrics::refit`) gives a glyph-content-stable size so those two lines
 //! stay in one paragraph instead of the first being split off as a pseudo-title.
-//!
-//! Skips when the bucket models are missing.
 
 #![cfg(feature = "ppocr")]
 
-use std::path::{Path, PathBuf};
+mod common;
 
 use translator::PpocrScript;
 use translator::catalog::InkKind;
 use translator::ocr::{TextBlock, TextLine, group_lines_into_paragraphs};
-use translator::ppocr::PpocrInkSpec;
-use translator::ppocr::{PpocrEngine, PpocrProfile, PpocrRecognizerSpec};
+use translator::ppocr::{
+    InkChannelOrder, PpocrEngine, PpocrInkSpec, PpocrProfile, PpocrRecognizerSpec,
+};
 use translator::text_metrics::measure_line;
 
-const MODEL_DIR: &str = "/home/david/AndroidStudioProjects/bucket/ocr/1/PP-OCRv5";
 const IMAGE_PATH: &str = "files/live-overlay/kindle-pic.jpg";
-
-fn model_paths() -> Option<(PathBuf, PathBuf, PathBuf, PathBuf)> {
-    let dir = Path::new(MODEL_DIR);
-    let det = dir.join("PP-OCRv5_mobile_det.mnn");
-    let rec = dir.join("latin_PP-OCRv5_mobile_rec_infer.mnn");
-    let keys = dir.join("latin_PP-OCRv5_keys.txt");
-    let ink = dir.join("ink.mnn");
-    [&det, &rec, &keys, &ink]
-        .iter()
-        .all(|p| p.exists())
-        .then_some((det, rec, keys, ink))
-}
 
 /// Index of the block whose text contains `needle` (case-insensitive), if any.
 fn block_of<'a>(blocks: &'a [TextBlock], needle: &str) -> Option<usize> {
@@ -51,14 +37,11 @@ fn block_of<'a>(blocks: &'a [TextBlock], needle: &str) -> Option<usize> {
 fn indented_paragraph_first_line_groups_with_its_body() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let Some((det, rec, keys, ink)) = model_paths() else {
-        eprintln!("PPOCR bucket models missing under {MODEL_DIR}; skipping");
-        return;
-    };
-    let Ok(image) = image::open(IMAGE_PATH) else {
-        eprintln!("{IMAGE_PATH} missing; skipping");
-        return;
-    };
+    let det = common::ocr_model("PP-OCRv5_mobile_det.mnn");
+    let rec = common::ocr_model("latin_PP-OCRv5_mobile_rec_infer.mnn");
+    let keys = common::ocr_model("latin_PP-OCRv5_keys.txt");
+    let ink = common::ocr_model("ink.mnn");
+    let image = image::open(common::fixture(IMAGE_PATH)).expect("open fixture");
     // The photo is rotated 90°; bring the text upright so the horizontal grouper applies.
     let image = image.rotate90();
 
@@ -87,7 +70,7 @@ fn indented_paragraph_first_line_groups_with_its_body() {
     let lines = engine
         .recognize_text_in_boxes_image(&image, &boxes, &scripts, PpocrProfile::Still, None)
         .expect("recognize");
-    let masks = engine.ink_masks(&image, &boxes, None);
+    let masks = engine.ink_masks(&image, &boxes, None, InkChannelOrder::Rgb);
 
     // Same construction as the still pipeline: rebuild the grouping box from the
     // ink matte where available, otherwise keep the detection tight box.
@@ -111,6 +94,7 @@ fn indented_paragraph_first_line_groups_with_its_body() {
                 tight_box,
                 word_rects: vec![line.rect],
                 style_ranges: Vec::new(),
+                ink_color: None,
             }
         })
         .collect();

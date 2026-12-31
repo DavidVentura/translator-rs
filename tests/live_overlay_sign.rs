@@ -1,6 +1,6 @@
 #![cfg(feature = "ppocr")]
 
-use std::path::{Path, PathBuf};
+mod common;
 
 use image::ImageReader;
 use translator::DetectedTextBox;
@@ -10,13 +10,10 @@ use translator::ocr::{OrientedRect, Rect, TextBlock, TextLine, group_live_lines_
 use translator::ppocr::{PpocrEngine, PpocrProfile, PpocrRecognizerSpec};
 
 const DET_MAX_PIXELS: u32 = 350_000;
-const MODEL_DIR: &str = "/home/david/AndroidStudioProjects/bucket/ocr/1/PP-OCRv5";
 
 #[test]
 fn live_overlay_sign_lines_group_into_one_translation_unit() {
-    let Some(output) = run_live_fixture("files/live-overlay/sign.jpg") else {
-        return;
-    };
+    let output = run_live_fixture("files/live-overlay/sign.jpg");
     eprintln!("live sign recognised lines: {:?}", output.recognised_text);
     eprintln!("live sign blocks: {:?}", block_texts(&output.blocks));
 
@@ -48,9 +45,7 @@ fn live_overlay_sign_lines_group_into_one_translation_unit() {
 
 #[test]
 fn live_overlay_medicine_keeps_compound_label_and_bottom_copy_as_groups() {
-    let Some(output) = run_live_fixture("files/live-overlay/medicine.jpg") else {
-        return;
-    };
+    let output = run_live_fixture("files/live-overlay/medicine.jpg");
     eprintln!(
         "live medicine recognised lines: {:?}",
         output.recognised_text
@@ -109,9 +104,7 @@ fn live_overlay_book_angle_keeps_title_lines_as_one_group_without_absorbing_surr
 }
 
 fn assert_book_title_fixture(image: &str) {
-    let Some(output) = run_live_fixture(image) else {
-        return;
-    };
+    let output = run_live_fixture(image);
     eprintln!("live book recognised lines: {:?}", output.recognised_text);
     let blocks = block_texts(&output.blocks);
     eprintln!("live book blocks: {blocks:?}");
@@ -151,14 +144,13 @@ struct LiveFixtureOutput {
     blocks: Vec<TextBlock>,
 }
 
-fn run_live_fixture(default_image: &str) -> Option<LiveFixtureOutput> {
+fn run_live_fixture(image: &str) -> LiveFixtureOutput {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let image_path = fixture_path(default_image)?;
-    let Some((det_path, rec_path, keys_path)) = ppocr_paths() else {
-        eprintln!("PPOCR live fixture model files missing; skipping");
-        return None;
-    };
+    let image_path = common::fixture(image);
+    let det_path = common::ocr_model("PP-OCRv5_mobile_det.mnn");
+    let rec_path = common::ocr_model("latin_PP-OCRv5_mobile_rec_infer.mnn");
+    let keys_path = common::ocr_model("latin_PP-OCRv5_keys.txt");
 
     let rgba = ImageReader::open(&image_path)
         .expect("open live fixture")
@@ -221,47 +213,14 @@ fn run_live_fixture(default_image: &str) -> Option<LiveFixtureOutput> {
             tight_box: b.tight_box,
             word_rects: vec![line.rect],
             style_ranges: Vec::new(),
+            ink_color: None,
         })
         .collect();
     let blocks = group_live_lines_into_blocks(text_lines);
 
-    Some(LiveFixtureOutput {
+    LiveFixtureOutput {
         recognised_text,
         blocks,
-    })
-}
-
-fn fixture_path(default_image: &str) -> Option<PathBuf> {
-    let path =
-        env_var_path("LIVE_OVERLAY_FIXTURE_IMAGE").unwrap_or_else(|| PathBuf::from(default_image));
-    if !path.exists() {
-        eprintln!("live overlay fixture {} missing; skipping", path.display());
-        return None;
-    }
-    Some(path)
-}
-
-fn ppocr_paths() -> Option<(PathBuf, PathBuf, PathBuf)> {
-    let det = env_var_path("LIVE_OVERLAY_FIXTURE_DET")
-        .unwrap_or_else(|| Path::new(MODEL_DIR).join("PP-OCRv5_mobile_det.mnn"));
-    let rec = env_var_path("LIVE_OVERLAY_FIXTURE_REC")
-        .unwrap_or_else(|| Path::new(MODEL_DIR).join("latin_PP-OCRv5_mobile_rec_infer.mnn"));
-    let keys = env_var_path("LIVE_OVERLAY_FIXTURE_KEYS")
-        .unwrap_or_else(|| Path::new(MODEL_DIR).join("latin_PP-OCRv5_keys.txt"));
-    if det.exists() && rec.exists() && keys.exists() {
-        Some((det, rec, keys))
-    } else {
-        None
-    }
-}
-
-fn env_var_path(key: &str) -> Option<PathBuf> {
-    let raw = std::env::var(key).ok()?;
-    if let Some(rest) = raw.strip_prefix("~/") {
-        let home = std::env::var("HOME").ok()?;
-        Some(PathBuf::from(home).join(rest))
-    } else {
-        Some(PathBuf::from(raw))
     }
 }
 

@@ -1,8 +1,7 @@
 //! End-to-end smoke test for the LibreTranslate-compatible server: starts it
 //! on an ephemeral port over a real catalog and drives it with raw HTTP.
-//!
-//! Skipped (passes with no work) unless `TRANSLATOR_CATALOG_JSON` (path to an
-//! index JSON) and `TRANSLATOR_BASE_DIR` (install dir with models) are set.
+
+mod common;
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -14,7 +13,7 @@ use translator::font_provider::NoFontProvider;
 use translator::http::{
     BindAddress, HttpServerConfig, OcrSettings, ServeSettings, ServerHost, start,
 };
-use translator::{BackgroundMode, FsPackInstallChecker, TranslatorSession};
+use translator::{BackgroundMode, TranslatorSession};
 
 struct FixedHost(Arc<TranslatorSession>);
 
@@ -112,25 +111,8 @@ fn multipart(fields: &[(&str, Option<&str>, &[u8])]) -> (String, Vec<u8>) {
 
 #[test]
 fn libretranslate_endpoints() {
-    let (Some(catalog_path), Some(base_dir)) = (
-        std::env::var_os("TRANSLATOR_CATALOG_JSON"),
-        std::env::var("TRANSLATOR_BASE_DIR").ok(),
-    ) else {
-        eprintln!("TRANSLATOR_CATALOG_JSON / TRANSLATOR_BASE_DIR unset; skipping");
-        return;
-    };
-    let catalog_json = std::fs::read_to_string(catalog_path).expect("read catalog");
-    let checker = FsPackInstallChecker::new(&base_dir);
-    let session = Arc::new(
-        TranslatorSession::open(
-            &catalog_json,
-            None,
-            base_dir,
-            &checker,
-            translator::cpu::read_cpu_topology().expect("read cpu topology"),
-        )
-        .expect("open session"),
-    );
+    let install = common::Install::new("http", &["translate-es-en"]);
+    let session = Arc::new(install.session());
     let output_dir =
         std::env::temp_dir().join(format!("translator-http-smoke-{}", std::process::id()));
 
@@ -170,17 +152,15 @@ fn libretranslate_endpoints() {
 
     let languages = request(addr, "GET", "/languages", "", b"").json();
     let languages = languages.as_array().expect("languages array");
-    let Some(source) = languages.iter().find(|language| {
-        language["code"] != "en"
-            && language["targets"]
-                .as_array()
-                .is_some_and(|targets| targets.iter().any(|target| target == "en"))
-    }) else {
-        eprintln!("no language pair into English installed; skipping translation checks");
-        server.stop();
-        return;
-    };
-    let source_code = source["code"].as_str().expect("code").to_owned();
+    let spanish = languages
+        .iter()
+        .find(|language| language["code"] == "es")
+        .expect("spanish is listed");
+    assert!(
+        spanish["targets"]
+            .as_array()
+            .is_some_and(|targets| targets.iter().any(|target| target == "en"))
+    );
 
     let no_target = request(
         addr,
@@ -192,7 +172,7 @@ fn libretranslate_endpoints() {
     assert_eq!(no_target.status, 400);
     assert_eq!(no_target.json()["error"], "'target' is required");
 
-    let body = serde_json::json!({"q": "Hola mundo", "source": source_code, "target": "en"});
+    let body = serde_json::json!({"q": "Hola mundo", "source": "es", "target": "en"});
     let translated = request(
         addr,
         "POST",
@@ -214,7 +194,7 @@ fn libretranslate_endpoints() {
     );
     assert!(translated.get("detectedLanguage").is_none());
 
-    let batch = serde_json::json!({"q": ["Hola", "mundo"], "source": source_code, "target": "en"});
+    let batch = serde_json::json!({"q": ["Hola", "mundo"], "source": "es", "target": "en"});
     let batch = request(
         addr,
         "POST",
@@ -225,7 +205,7 @@ fn libretranslate_endpoints() {
     .json();
     assert_eq!(batch["translatedText"].as_array().map(Vec::len), Some(2));
 
-    let form = format!("q=Hola+mundo&source={source_code}&target=en");
+    let form = "q=Hola+mundo&source=es&target=en";
     let form = request(
         addr,
         "POST",
@@ -248,7 +228,7 @@ fn libretranslate_endpoints() {
 
     let (content_type, upload) = multipart(&[
         ("file", Some("note.txt"), b"Hola mundo.\nBuenos dias."),
-        ("source", None, source_code.as_bytes()),
+        ("source", None, b"es"),
         ("target", None, b"en"),
     ]);
     let file = request(addr, "POST", "/translate_file", &content_type, &upload);

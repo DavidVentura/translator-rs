@@ -12,6 +12,8 @@
 //! validation is still required.
 #![cfg(feature = "planar-tracker")]
 
+mod common;
+
 use std::f32::consts::PI;
 use std::path::PathBuf;
 
@@ -26,11 +28,7 @@ use translator::planar_tracker::{
 
 /// Where Phase A's bench photos live.
 fn fixture(name: &str) -> PathBuf {
-    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push("files");
-    p.push("live-overlay");
-    p.push(name);
-    p
+    common::fixture(&format!("files/live-overlay/{name}"))
 }
 
 /// Resize the image so its short edge is `short_edge_px`, convert to

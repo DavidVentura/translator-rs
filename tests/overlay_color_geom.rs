@@ -13,7 +13,7 @@
 
 #![cfg(feature = "ppocr")]
 
-use std::path::{Path, PathBuf};
+mod common;
 
 use image::{DynamicImage, ImageReader};
 use translator::DetectedTextBox;
@@ -21,11 +21,8 @@ use translator::catalog::InkKind;
 use translator::color_matting::union_ink_mask;
 use translator::ocr::{ReadingOrder, TextBlock, TextLine, sample_line_color};
 use translator::overlay::prepare_overlay_image;
-use translator::ppocr::PpocrInkSpec;
-use translator::ppocr::{PpocrEngine, PpocrProfile};
+use translator::ppocr::{InkChannelOrder, PpocrEngine, PpocrInkSpec, PpocrProfile};
 use translator::settings::BackgroundMode;
-
-const MODEL_DIR: &str = "/home/david/AndroidStudioProjects/bucket/ocr/1/PP-OCRv5";
 
 /// One detected line's core colour and its vertical position, for ordering top-to-bottom.
 struct LineColor {
@@ -33,14 +30,10 @@ struct LineColor {
     lum: i32,
 }
 
-fn run(image: &str) -> Option<Vec<LineColor>> {
-    let det_path = Path::new(MODEL_DIR).join("PP-OCRv5_mobile_det.mnn");
-    let ink_path = Path::new(MODEL_DIR).join("ink.mnn");
-    let img_path = PathBuf::from(image);
-    if !img_path.exists() || !det_path.exists() || !ink_path.exists() {
-        eprintln!("fixture or models missing; skipping {image}");
-        return None;
-    }
+fn run(image: &str) -> Vec<LineColor> {
+    let det_path = common::ocr_model("PP-OCRv5_mobile_det.mnn");
+    let ink_path = common::ocr_model("ink.mnn");
+    let img_path = common::fixture(image);
     let rgba = ImageReader::open(&img_path)
         .expect("open")
         .decode()
@@ -64,7 +57,7 @@ fn run(image: &str) -> Option<Vec<LineColor>> {
     let boxes: Vec<DetectedTextBox> = engine
         .detect_only_image(&dyn_image, PpocrProfile::Still)
         .expect("detect");
-    let ink_masks = engine.ink_masks(&dyn_image, &boxes, None);
+    let ink_masks = engine.ink_masks(&dyn_image, &boxes, None, InkChannelOrder::Rgb);
     let union = union_ink_mask(&rgba, &boxes, &ink_masks, &[]);
 
     // One block per detected line; empty translation (we only read the sampled colours, nothing is
@@ -79,6 +72,7 @@ fn run(image: &str) -> Option<Vec<LineColor>> {
                 tight_box: b.tight_box,
                 word_rects: vec![b.rect],
                 style_ranges: Vec::new(),
+                ink_color: None,
             }],
         })
         .collect();
@@ -112,16 +106,14 @@ fn run(image: &str) -> Option<Vec<LineColor>> {
         })
         .collect();
     out.sort_by(|a, b| a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal));
-    Some(out)
+    out
 }
 
 /// The pipeline must reproduce the black→#888 ink gradient as a per-line colour gradient — proving
 /// the matte sampling, not just the renderer, carries geometry across lines of one paragraph.
 #[test]
 fn gradient_image_yields_a_per_line_colour_gradient() {
-    let Some(lines) = run("tests/fixtures/gradient_test.png") else {
-        return;
-    };
+    let lines = run("tests/fixtures/gradient_test.png");
     let lums: Vec<i32> = lines.iter().map(|l| l.lum).collect();
     eprintln!("gradient per-line luminance (top→bottom): {lums:?}");
 
@@ -160,9 +152,7 @@ fn gradient_image_yields_a_per_line_colour_gradient() {
 /// detection itself is covered hermetically by `text_metrics::word_emphasis_colors`.
 #[test]
 fn emphasis_image_lines_read_as_black_body() {
-    let Some(lines) = run("tests/fixtures/emphasis_test.png") else {
-        return;
-    };
+    let lines = run("tests/fixtures/emphasis_test.png");
     let lums: Vec<i32> = lines.iter().map(|l| l.lum).collect();
     eprintln!("emphasis per-line geometric-core luminance (black body): {lums:?}");
 

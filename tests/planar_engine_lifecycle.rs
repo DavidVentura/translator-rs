@@ -13,6 +13,8 @@
 //! exact ground truth and no I/O variability.
 #![cfg(feature = "planar-tracker")]
 
+mod common;
+
 use std::f32::consts::PI;
 use std::path::PathBuf;
 
@@ -26,11 +28,7 @@ use translator::planar_engine::{
 use translator::planar_tracker::TrackerConfig;
 
 fn fixture(name: &str) -> PathBuf {
-    let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push("files");
-    p.push("live-overlay");
-    p.push(name);
-    p
+    common::fixture(&format!("files/live-overlay/{name}"))
 }
 
 fn load_gray(name: &str, short_edge_px: u32) -> GrayImage {

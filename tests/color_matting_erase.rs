@@ -22,7 +22,9 @@
 
 #![cfg(feature = "ppocr")]
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::PathBuf;
 use std::time::Instant;
 
 use image::imageops::FilterType;
@@ -34,11 +36,9 @@ use translator::catalog::InkKind;
 use translator::color_matting::{MattedStrip, mat_detections, union_ink_mask};
 use translator::ocr::{ReadingOrder, Rect, TextBlock, TextLine};
 use translator::overlay::prepare_overlay_image;
-use translator::ppocr::PpocrInkSpec;
-use translator::ppocr::{PpocrEngine, PpocrProfile};
+use translator::ppocr::{InkChannelOrder, PpocrEngine, PpocrInkSpec, PpocrProfile};
 use translator::settings::BackgroundMode;
 
-const MODEL_DIR: &str = "/home/david/AndroidStudioProjects/bucket/ocr/1/PP-OCRv5";
 const DUMP_ROOT: &str = "smoke-out/color-matting-erase";
 const DET_MAX_SIDE: u32 = 1500;
 
@@ -97,16 +97,8 @@ fn erase_sign() {
 fn run_case(image_path: &str, case: &str) {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let image_path = PathBuf::from(image_path);
-    if !image_path.exists() {
-        eprintln!("fixture {} missing; skipping", image_path.display());
-        return;
-    }
-    let det_path = Path::new(MODEL_DIR).join("PP-OCRv5_mobile_det.mnn");
-    if !det_path.exists() {
-        eprintln!("PPOCR det model missing; skipping");
-        return;
-    }
+    let image_path = common::fixture(image_path);
+    let det_path = common::ocr_model("PP-OCRv5_mobile_det.mnn");
     let dump_dir = PathBuf::from(DUMP_ROOT).join(case);
     std::fs::create_dir_all(&dump_dir).expect("create dump dir");
 
@@ -126,11 +118,7 @@ fn run_case(image_path: &str, case: &str) {
     let rgba = raw.to_rgba8();
     let dyn_image = downscale_to_max_side(raw, DET_MAX_SIDE);
 
-    let ink_path = Path::new(MODEL_DIR).join("ink.mnn");
-    if !ink_path.exists() {
-        eprintln!("ink model missing; skipping");
-        return;
-    }
+    let ink_path = common::ocr_model("ink.mnn");
     let engine = PpocrEngine::load(
         &det_path,
         None,
@@ -154,7 +142,7 @@ fn run_case(image_path: &str, case: &str) {
     // Matte against the full-res frame, the same way the live compositor does.
     let full = DynamicImage::ImageRgba8(rgba.clone());
     let t_mat = Instant::now();
-    let ink_masks = engine.ink_masks(&full, &boxes, None);
+    let ink_masks = engine.ink_masks(&full, &boxes, None, InkChannelOrder::Rgb);
     let strips = mat_detections(&rgba, &boxes, &ink_masks, &[], &[]);
     let mat_ms = t_mat.elapsed().as_secs_f64() * 1000.0;
 
@@ -480,13 +468,9 @@ fn overlay_erase_book_page() {
 
 fn overlay_case(image_path: &str, case: &str) {
     let _ = env_logger::builder().is_test(true).try_init();
-    let image_path = PathBuf::from(image_path);
-    let det_path = Path::new(MODEL_DIR).join("PP-OCRv5_mobile_det.mnn");
-    let ink_path = Path::new(MODEL_DIR).join("ink.mnn");
-    if !image_path.exists() || !det_path.exists() || !ink_path.exists() {
-        eprintln!("fixture or model missing; skipping");
-        return;
-    }
+    let image_path = common::fixture(image_path);
+    let det_path = common::ocr_model("PP-OCRv5_mobile_det.mnn");
+    let ink_path = common::ocr_model("ink.mnn");
     let dump_dir = PathBuf::from(DUMP_ROOT).join(case);
     std::fs::create_dir_all(&dump_dir).expect("create dump dir");
 
@@ -520,7 +504,7 @@ fn overlay_case(image_path: &str, case: &str) {
     let boxes: Vec<DetectedTextBox> = det.iter().map(|b| b.scaled_xy(sx, sy)).collect();
 
     let full = DynamicImage::ImageRgba8(rgba.clone());
-    let ink_masks = engine.ink_masks(&full, &boxes, None);
+    let ink_masks = engine.ink_masks(&full, &boxes, None, InkChannelOrder::Rgb);
     let union = union_ink_mask(&rgba, &boxes, &ink_masks, &[]);
 
     // One block per detected line, empty translation so nothing is drawn over

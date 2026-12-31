@@ -8,6 +8,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(feature = "pdf")]
 use crate::api::ScriptedLanguage;
 use crate::font_provider::FontProvider;
 use crate::txt::TxtLayout;

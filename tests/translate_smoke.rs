@@ -1,9 +1,8 @@
 //! End-to-end smoke test for the slimt-backed BergamotEngine.
-//!
-//! Skipped (passes with no work) when the bergamot Spanish/English assets
-//! aren't installed on the test host.
 
-use std::path::PathBuf;
+mod common;
+
+use std::time::{Duration, Instant};
 
 use translator::bergamot::{BergamotEngine, ModelPaths};
 use translator::html_translate;
@@ -23,48 +22,27 @@ fn translate_html_via_engine(
     })
 }
 
-fn asset_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = PathBuf::from(home).join(".local/share/dev.davidv.translator/bin");
-    root.is_dir().then_some(root)
-}
-
-fn paths_for(root: &PathBuf, pair: &str) -> ModelPaths {
+fn paths_for(install: &common::Install, pair: &str) -> ModelPaths {
+    let bin = install.dir.join("bin");
     ModelPaths {
-        model: root.join(format!("model.{pair}.intgemm.alphas.bin")),
-        vocabulary: root.join(format!("vocab.{pair}.spm")),
-        shortlist: root.join(format!("lex.50.50.{pair}.s2t.bin")),
+        model: bin.join(format!("model.{pair}.intgemm.alphas.bin")),
+        vocabulary: bin.join(format!("vocab.{pair}.spm")),
+        shortlist: Some(bin.join(format!("lex.50.50.{pair}.s2t.bin"))),
         target_vocabulary: None,
     }
 }
 
-/// Two-vocab pack layout: Mozilla's CJK pairs ship `srcvocab.*.spm` +
-/// `trgvocab.*.spm` instead of a shared `vocab.*.spm`. Caller provides
-/// a directory that holds the unpacked tensors plus both vocabularies.
-fn dual_vocab_paths_for(root: &std::path::Path, pair: &str) -> ModelPaths {
-    ModelPaths {
-        model: root.join(format!("model.{pair}.intgemm.alphas.bin")),
-        vocabulary: root.join(format!("srcvocab.{pair}.spm")),
-        shortlist: root.join(format!("lex.50.50.{pair}.s2t.bin")),
-        target_vocabulary: Some(root.join(format!("trgvocab.{pair}.spm"))),
+/// A slimt worker lets go of the model just after it hands over the result, so the
+/// mapping can outlive an evict by a moment.
+fn wait_until_unmapped(count_mappings: impl Fn() -> usize) {
+    let evicted = Instant::now();
+    while count_mappings() > 0 {
+        assert!(
+            evicted.elapsed() < Duration::from_secs(2),
+            "model file is still mapped after evict"
+        );
+        std::thread::yield_now();
     }
-}
-
-/// Locate a two-vocab pack on disk, falling back to the project's bucket
-/// scratch dirs (`/tmp/{pair}-bin`) populated by the developer's earlier
-/// gunzip pass. Returns `None` when the assets aren't present so CI without
-/// the models still runs.
-fn dual_vocab_root(pair: &str, scratch: &str) -> Option<std::path::PathBuf> {
-    let candidates = [std::path::PathBuf::from(format!("/tmp/{scratch}-bin"))];
-    for cand in candidates {
-        let model = cand.join(format!("model.{pair}.intgemm.alphas.bin"));
-        let src = cand.join(format!("srcvocab.{pair}.spm"));
-        let tgt = cand.join(format!("trgvocab.{pair}.spm"));
-        if model.exists() && src.exists() && tgt.exists() {
-            return Some(cand);
-        }
-    }
-    None
 }
 
 #[test]
@@ -74,11 +52,16 @@ fn translates_english_to_chinese_two_vocab() {
     // `decoder_Wemb` (Chinese vocab size) tensors. Before slimt's two-vocab
     // support this combination crashed in `intgemm::PrepareBQuantizedTransposed`
     // during model load. The test exercises the full src→tgt path.
-    let Some(root) = dual_vocab_root("enzh", "en-zh") else {
-        eprintln!("en-zh two-vocab assets missing under /tmp/en-zh-bin; skipping");
-        return;
+    let install = common::Install::new(
+        "translates_english_to_chinese_two_vocab",
+        &["translate-en-zh"],
+    );
+    let bin = install.dir.join("bin");
+    let paths = ModelPaths {
+        vocabulary: bin.join("srcvocab.enzh.spm"),
+        target_vocabulary: Some(bin.join("trgvocab.enzh.spm")),
+        ..paths_for(&install, "enzh")
     };
-    let paths = dual_vocab_paths_for(&root, "enzh");
 
     let mut engine = BergamotEngine::new();
     engine
@@ -114,15 +97,8 @@ fn translates_english_to_chinese_two_vocab() {
 
 #[test]
 fn translates_spanish_to_english() {
-    let Some(root) = asset_root() else {
-        eprintln!("translator assets not installed; skipping");
-        return;
-    };
-    let paths = paths_for(&root, "esen");
-    if !paths.model.exists() || !paths.vocabulary.exists() || !paths.shortlist.exists() {
-        eprintln!("esen assets missing; skipping");
-        return;
-    }
+    let install = common::Install::new("translates_spanish_to_english", &["translate-es-en"]);
+    let paths = paths_for(&install, "esen");
 
     let mut engine = BergamotEngine::new();
     engine
@@ -145,15 +121,11 @@ fn translates_spanish_to_english() {
 
 #[test]
 fn translates_html_en_to_es_preserving_tags() {
-    let Some(root) = asset_root() else {
-        eprintln!("translator assets not installed; skipping");
-        return;
-    };
-    let paths = paths_for(&root, "enes");
-    if !paths.model.exists() || !paths.vocabulary.exists() || !paths.shortlist.exists() {
-        eprintln!("enes assets missing; skipping");
-        return;
-    }
+    let install = common::Install::new(
+        "translates_html_en_to_es_preserving_tags",
+        &["translate-en-es"],
+    );
+    let paths = paths_for(&install, "enes");
 
     let mut engine = BergamotEngine::new();
     engine
@@ -205,15 +177,11 @@ fn translates_html_en_to_es_preserving_tags() {
 
 #[test]
 fn html_passes_through_data_attributes_verbatim() {
-    let Some(root) = asset_root() else {
-        eprintln!("translator assets not installed; skipping");
-        return;
-    };
-    let paths = paths_for(&root, "enes");
-    if !paths.model.exists() {
-        eprintln!("enes assets missing; skipping");
-        return;
-    }
+    let install = common::Install::new(
+        "html_passes_through_data_attributes_verbatim",
+        &["translate-en-es"],
+    );
+    let paths = paths_for(&install, "enes");
 
     let mut engine = BergamotEngine::new();
     engine
@@ -263,15 +231,11 @@ fn malformed_html_recovers_via_html5ever() {
     // Rust-side html5ever parser is HTML5-compliant and recovers gracefully.
     // The bad fragment should still produce a non-empty Spanish translation
     // and the surrounding good fragment must not be affected.
-    let Some(root) = asset_root() else {
-        eprintln!("translator assets not installed; skipping");
-        return;
-    };
-    let paths = paths_for(&root, "enes");
-    if !paths.model.exists() {
-        eprintln!("enes assets missing; skipping");
-        return;
-    }
+    let install = common::Install::new(
+        "malformed_html_recovers_via_html5ever",
+        &["translate-en-es"],
+    );
+    let paths = paths_for(&install, "enes");
 
     let mut engine = BergamotEngine::new();
     engine
@@ -315,15 +279,11 @@ fn html_mode_treats_tags_as_markup_not_text() {
     // Same input, once as plain-text and once as HTML. In HTML mode the tags
     // should not appear inside translated phrases as literal words; in plain
     // mode they typically would.
-    let Some(root) = asset_root() else {
-        eprintln!("translator assets not installed; skipping");
-        return;
-    };
-    let paths = paths_for(&root, "enes");
-    if !paths.model.exists() {
-        eprintln!("enes assets missing; skipping");
-        return;
-    }
+    let install = common::Install::new(
+        "html_mode_treats_tags_as_markup_not_text",
+        &["translate-en-es"],
+    );
+    let paths = paths_for(&install, "enes");
 
     let mut engine = BergamotEngine::new();
     engine
@@ -359,16 +319,12 @@ fn swapping_between_loaded_models_uses_the_right_one() {
     // Load both directions, fire interleaved translate calls, and check that
     // each call routes to the right model rather than re-using whichever was
     // last loaded.
-    let Some(root) = asset_root() else {
-        eprintln!("translator assets not installed; skipping");
-        return;
-    };
-    let esen = paths_for(&root, "esen");
-    let enes = paths_for(&root, "enes");
-    if !esen.model.exists() || !enes.model.exists() {
-        eprintln!("esen or enes assets missing; skipping");
-        return;
-    }
+    let install = common::Install::new(
+        "swapping_between_loaded_models_uses_the_right_one",
+        &["translate-en-es", "translate-es-en"],
+    );
+    let esen = paths_for(&install, "esen");
+    let enes = paths_for(&install, "enes");
 
     let mut engine = BergamotEngine::new();
     engine
@@ -401,15 +357,11 @@ fn swapping_between_loaded_models_uses_the_right_one() {
 
 #[test]
 fn evict_makes_key_unusable_then_reload_works_again() {
-    let Some(root) = asset_root() else {
-        eprintln!("translator assets not installed; skipping");
-        return;
-    };
-    let paths = paths_for(&root, "esen");
-    if !paths.model.exists() {
-        eprintln!("esen assets missing; skipping");
-        return;
-    }
+    let install = common::Install::new(
+        "evict_makes_key_unusable_then_reload_works_again",
+        &["translate-es-en"],
+    );
+    let paths = paths_for(&install, "esen");
 
     let mut engine = BergamotEngine::new();
     engine.load_model_into_cache(&paths, "es-en").expect("load");
@@ -417,7 +369,7 @@ fn evict_makes_key_unusable_then_reload_works_again() {
     let outs = engine
         .translate_multiple(&["El gato come pescado.".to_string()], "es-en")
         .expect("translate before evict");
-    assert!(outs[0].to_lowercase().contains("cat"));
+    assert!(outs[0].to_lowercase().contains("cat"), "{outs:?}");
 
     engine.evict("es-en");
 
@@ -436,22 +388,15 @@ fn evict_makes_key_unusable_then_reload_works_again() {
     let outs = engine
         .translate_multiple(&["El gato come pescado.".to_string()], "es-en")
         .expect("translate after reload");
-    assert!(outs[0].to_lowercase().contains("cat"));
+    assert!(outs[0].to_lowercase().contains("cat"), "{outs:?}");
 }
 
 #[test]
 fn evict_unmaps_the_model_file() {
     // Verify slimt actually releases the mmap when we drop the SlimtModel.
     // Inspect /proc/self/maps for the model file path before/after evict.
-    let Some(root) = asset_root() else {
-        eprintln!("translator assets not installed; skipping");
-        return;
-    };
-    let paths = paths_for(&root, "esen");
-    if !paths.model.exists() {
-        eprintln!("esen assets missing; skipping");
-        return;
-    }
+    let install = common::Install::new("evict_unmaps_the_model_file", &["translate-es-en"]);
+    let paths = paths_for(&install, "esen");
 
     let model_path = paths.model.canonicalize().expect("canonicalize");
     let model_str = model_path.to_str().expect("utf8");
@@ -485,26 +430,17 @@ fn evict_unmaps_the_model_file() {
 
     engine.evict("es-en");
 
-    let mapped_after_evict = count_mappings();
-    eprintln!("[evict_unmaps] mappings after evict: {mapped_after_evict}");
-    assert_eq!(
-        mapped_after_evict, 0,
-        "model file is still mapped after evict — eviction did not release mmap"
-    );
+    wait_until_unmapped(count_mappings);
 }
 
 #[test]
 fn many_load_evict_cycles_do_not_leak_mappings() {
     // Hammer load + evict to make sure we don't accumulate stale mmaps.
-    let Some(root) = asset_root() else {
-        eprintln!("translator assets not installed; skipping");
-        return;
-    };
-    let paths = paths_for(&root, "esen");
-    if !paths.model.exists() {
-        eprintln!("esen assets missing; skipping");
-        return;
-    }
+    let install = common::Install::new(
+        "many_load_evict_cycles_do_not_leak_mappings",
+        &["translate-es-en"],
+    );
+    let paths = paths_for(&install, "esen");
 
     let model_path = paths.model.canonicalize().expect("canonicalize");
     let model_str = model_path.to_str().expect("utf8");
@@ -523,12 +459,7 @@ fn many_load_evict_cycles_do_not_leak_mappings() {
         engine.evict("es-en");
     }
 
-    let mappings = count_mappings();
-    eprintln!("[load_evict_cycles] mappings after 8 cycles: {mappings}");
-    assert_eq!(
-        mappings, 0,
-        "load+evict loop leaked {mappings} mmap(s) of the model"
-    );
+    wait_until_unmapped(count_mappings);
 }
 
 #[test]
@@ -537,16 +468,12 @@ fn two_loaded_models_each_account_for_exactly_one_mapping() {
     // the model files (one each), and the count must not grow as we translate
     // with them in alternation. Evicting A must drop A's mapping but leave B
     // alone.
-    let Some(root) = asset_root() else {
-        eprintln!("translator assets not installed; skipping");
-        return;
-    };
-    let esen = paths_for(&root, "esen");
-    let enes = paths_for(&root, "enes");
-    if !esen.model.exists() || !enes.model.exists() {
-        eprintln!("esen or enes assets missing; skipping");
-        return;
-    }
+    let install = common::Install::new(
+        "two_loaded_models_each_account_for_exactly_one_mapping",
+        &["translate-en-es", "translate-es-en"],
+    );
+    let esen = paths_for(&install, "esen");
+    let enes = paths_for(&install, "enes");
 
     let esen_path = esen.model.canonicalize().expect("canonicalize esen");
     let enes_path = enes.model.canonicalize().expect("canonicalize enes");
@@ -587,27 +514,23 @@ fn two_loaded_models_each_account_for_exactly_one_mapping() {
 
     // Evict only one; the other must remain fully usable.
     engine.evict("es-en");
-    assert_eq!(esen_count(), 0, "esen must be unmapped after evict");
+    wait_until_unmapped(esen_count);
     assert_eq!(enes_count(), 1, "enes must still be mapped");
 
     let outs = engine
         .translate_multiple(&["The cat eats fish.".to_string()], "en-es")
         .expect("en->es after sibling evict");
-    assert!(outs[0].to_lowercase().contains("gato"));
+    assert!(outs[0].to_lowercase().contains("gato"), "{outs:?}");
     assert_eq!(enes_count(), 1, "enes must still hold one mapping");
 }
 
 #[test]
 fn translate_with_alignment_returns_aligned_tokens() {
-    let Some(root) = asset_root() else {
-        eprintln!("translator assets not installed; skipping");
-        return;
-    };
-    let paths = paths_for(&root, "esen");
-    if !paths.model.exists() {
-        eprintln!("esen assets missing; skipping");
-        return;
-    }
+    let install = common::Install::new(
+        "translate_with_alignment_returns_aligned_tokens",
+        &["translate-es-en"],
+    );
+    let paths = paths_for(&install, "esen");
 
     let mut engine = BergamotEngine::new();
     engine
@@ -638,15 +561,11 @@ fn html_inline_tags_share_one_translation_call() {
     // one full sentence ("The cat eats fish") so it can pick the right
     // pronoun/agreement, and alignments route the translated content back
     // into the original DOM nodes.
-    let Some(root) = asset_root() else {
-        eprintln!("translator assets not installed; skipping");
-        return;
-    };
-    let paths = paths_for(&root, "enes");
-    if !paths.model.exists() {
-        eprintln!("enes assets missing; skipping");
-        return;
-    }
+    let install = common::Install::new(
+        "html_inline_tags_share_one_translation_call",
+        &["translate-en-es"],
+    );
+    let paths = paths_for(&install, "enes");
 
     let mut engine = BergamotEngine::new();
     engine
@@ -687,15 +606,11 @@ fn html_inline_tags_share_one_translation_call() {
 fn html_attributes_pass_through_verbatim_under_real_model() {
     // Attributes must round-trip exactly: href, data-*, class, style, id, etc.
     // The pipeline never touches structure or attributes — only text leaves.
-    let Some(root) = asset_root() else {
-        eprintln!("translator assets not installed; skipping");
-        return;
-    };
-    let paths = paths_for(&root, "enes");
-    if !paths.model.exists() {
-        eprintln!("enes assets missing; skipping");
-        return;
-    }
+    let install = common::Install::new(
+        "html_attributes_pass_through_verbatim_under_real_model",
+        &["translate-en-es"],
+    );
+    let paths = paths_for(&install, "enes");
 
     let mut engine = BergamotEngine::new();
     engine
@@ -733,15 +648,11 @@ fn html_attributes_pass_through_verbatim_under_real_model() {
 fn html_block_level_elements_translate_independently() {
     // Two paragraphs are independent translation scopes. Each <p> goes to the
     // model as its own input; the model never mashes them into one sentence.
-    let Some(root) = asset_root() else {
-        eprintln!("translator assets not installed; skipping");
-        return;
-    };
-    let paths = paths_for(&root, "enes");
-    if !paths.model.exists() {
-        eprintln!("enes assets missing; skipping");
-        return;
-    }
+    let install = common::Install::new(
+        "html_block_level_elements_translate_independently",
+        &["translate-en-es"],
+    );
+    let paths = paths_for(&install, "enes");
 
     let mut engine = BergamotEngine::new();
     engine
@@ -775,15 +686,8 @@ fn html_block_level_elements_translate_independently() {
 fn html_void_tags_stay_in_place() {
     // <br>, <img>, <hr> have no text node — they must remain in the DOM at
     // the exact position they appeared, untouched by the translator.
-    let Some(root) = asset_root() else {
-        eprintln!("translator assets not installed; skipping");
-        return;
-    };
-    let paths = paths_for(&root, "enes");
-    if !paths.model.exists() {
-        eprintln!("enes assets missing; skipping");
-        return;
-    }
+    let install = common::Install::new("html_void_tags_stay_in_place", &["translate-en-es"]);
+    let paths = paths_for(&install, "enes");
 
     let mut engine = BergamotEngine::new();
     engine

@@ -1,12 +1,11 @@
 //! Streams speech through an install made from the download bucket's gzipped files.
 //!
-//! Needs `TRANSLATOR_TEST_INDEX` (a catalog JSON) and, to transcribe,
-//! `TRANSLATOR_TEST_BUCKET` (a local mirror of the download bucket) and `ffmpeg`.
-//! Skipped when a variable is missing.
+//! Needs `ffmpeg`.
+
+mod common;
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -51,21 +50,18 @@ fn listener() -> (Arc<Events>, mpsc::Receiver<TranscriptionEvent>) {
     (Arc::new(Events(sender)), receiver)
 }
 
-fn open_session(base: &Path) -> Option<TranslatorSession> {
-    let index = std::env::var_os("TRANSLATOR_TEST_INDEX")?;
-    let json = fs::read_to_string(index).expect("read catalog");
-    let session = TranslatorSession::open(
-        &json,
+fn open_session(base: &Path) -> TranslatorSession {
+    TranslatorSession::open(
+        &common::catalog_json(),
         None,
         base.display().to_string(),
         &FsPackInstallChecker::new(base),
         translator::cpu::read_cpu_topology().expect("read cpu topology"),
     )
-    .expect("catalog parses");
-    Some(session)
+    .expect("catalog parses")
 }
 
-fn install_from_bucket(session: &TranslatorSession, bucket: &Path, plan: DownloadPlan) {
+fn install_from_bucket(session: &TranslatorSession, plan: DownloadPlan) {
     let tasks = plan.tasks.clone();
     let installation = session.begin_install(plan).expect("begin install");
     for task in &tasks {
@@ -76,12 +72,7 @@ fn install_from_bucket(session: &TranslatorSession, bucket: &Path, plan: Downloa
         else {
             panic!("{} is not staged as gzip", task.install_path);
         };
-        let (_, bucket_path) = task
-            .url
-            .split_once("://")
-            .and_then(|(_, rest)| rest.split_once('/'))
-            .expect("catalog urls are absolute");
-        let compressed = File::open(bucket.join(bucket_path)).expect("open bucket file");
+        let compressed = File::open(common::bucket_path(&task.url)).expect("open bucket file");
         let mut target = File::create(path).expect("create staged file");
         std::io::copy(&mut flate2::read::GzDecoder::new(compressed), &mut target)
             .expect("decompress bucket file");
@@ -92,27 +83,8 @@ fn install_from_bucket(session: &TranslatorSession, bucket: &Path, plan: Downloa
         .expect("commit install");
 }
 
-fn sample(path: &str) -> Vec<f32> {
-    let output = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(path))
-        .args([
-            "-f",
-            "f32le",
-            "-ac",
-            "1",
-            "-ar",
-            &SAMPLE_RATE.to_string(),
-            "-",
-        ])
-        .output()
-        .expect("run ffmpeg");
-    assert!(output.status.success(), "ffmpeg failed on {path}");
-    output
-        .stdout
-        .chunks_exact(4)
-        .map(|bytes| f32::from_le_bytes(bytes.try_into().expect("four bytes")))
-        .collect()
+fn sample(name: &str) -> Vec<f32> {
+    common::voice_sample(name, SAMPLE_RATE)
 }
 
 fn next_event(events: &mpsc::Receiver<TranscriptionEvent>) -> TranscriptionEvent {
@@ -129,9 +101,7 @@ fn normalized(text: &str) -> String {
 #[test]
 fn english_plan_unzips_the_model_and_its_dependencies() {
     let base = TempDir::new("plan");
-    let Some(session) = open_session(&base.0) else {
-        return;
-    };
+    let session = open_session(&base.0);
 
     let plan = session
         .plan_download("en", Feature::Asr, None)
@@ -161,12 +131,7 @@ fn english_plan_unzips_the_model_and_its_dependencies() {
 #[test]
 fn transcribes_speech_around_a_pause_from_a_gzip_install() {
     let base = TempDir::new("live");
-    let Some(session) = open_session(&base.0) else {
-        return;
-    };
-    let Some(bucket) = std::env::var_os("TRANSLATOR_TEST_BUCKET").map(PathBuf::from) else {
-        return;
-    };
+    let session = open_session(&base.0);
     let (unheard, _) = listener();
     let missing = session
         .start_transcription("en", unheard)
@@ -176,7 +141,7 @@ fn transcribes_speech_around_a_pause_from_a_gzip_install() {
     let plan = session
         .plan_download("en", Feature::Asr, None)
         .expect("en has speech recognition");
-    install_from_bucket(&session, &bucket, plan);
+    install_from_bucket(&session, plan);
     assert!(
         session
             .plan_download("en", Feature::Asr, None)
@@ -192,7 +157,7 @@ fn transcribes_speech_around_a_pause_from_a_gzip_install() {
 }
 
 fn commits_before_the_end_and_flushes_on_finish(session: &TranslatorSession) {
-    let speech = sample("samples/en/hfc_female_medium.wav");
+    let speech = sample("en/hfc_female_medium");
     let pause = vec![0.0; 4 * SAMPLE_RATE as usize];
     let (listener, events) = listener();
     let live = session.start_transcription("en", listener).expect("start");
@@ -256,7 +221,7 @@ fn commits_before_the_end_and_flushes_on_finish(session: &TranslatorSession) {
 }
 
 fn hears_when_the_speaker_is_done(session: &TranslatorSession) {
-    let speech = sample("samples/en/hfc_female_medium.wav");
+    let speech = sample("en/hfc_female_medium");
     let silence = vec![0.0; 10 * SAMPLE_RATE as usize];
     let heard = |audio: &[f32]| {
         let mut endpointer = session.speech_endpointer("en").expect("vad is installed");
@@ -281,7 +246,7 @@ fn hears_when_the_speaker_is_done(session: &TranslatorSession) {
 fn cancelling_silences_the_listener(session: &TranslatorSession) {
     let (listener, events) = listener();
     let live = session.start_transcription("en", listener).expect("start");
-    live.push(&sample("samples/en/hfc_female_medium.wav"))
+    live.push(&sample("en/hfc_female_medium"))
         .expect("accepts audio");
     live.cancel();
     assert_eq!(live.push(&[0.0]), Err(PushError::Ended));
@@ -310,17 +275,12 @@ fn a_corrupt_model_fails_through_the_listener(session: &TranslatorSession, base:
 #[test]
 fn detects_which_installed_language_is_spoken() {
     let base = TempDir::new("detect");
-    let Some(session) = open_session(&base.0) else {
-        return;
-    };
-    let Some(bucket) = std::env::var_os("TRANSLATOR_TEST_BUCKET").map(PathBuf::from) else {
-        return;
-    };
+    let session = open_session(&base.0);
     for language in ["en", "fr"] {
         let plan = session
             .plan_download(language, Feature::Asr, None)
             .expect("has speech recognition");
-        install_from_bucket(&session, &bucket, plan);
+        install_from_bucket(&session, plan);
     }
 
     let silence = vec![0.0; 10 * SAMPLE_RATE as usize];
@@ -332,7 +292,7 @@ fn detects_which_installed_language_is_spoken() {
             .collect::<Vec<_>>()
     };
 
-    let french = detect_and_transcribe(&session, &after_silence("samples/fr/siwis_medium.wav"));
+    let french = detect_and_transcribe(&session, &after_silence("fr/siwis_medium"));
     assert_eq!(
         french.first(),
         Some(&TranscriptionEvent::LanguageDetected {
@@ -353,9 +313,9 @@ fn detects_which_installed_language_is_spoken() {
     assert!(text.starts_with("un arcenciel"), "{text}");
     assert!(words[0].start_seconds >= 9.5, "{:?}", words[0]);
 
-    let mut french_then_english = sample("samples/fr/siwis_medium.wav");
+    let mut french_then_english = sample("fr/siwis_medium");
     french_then_english.truncate(SAMPLE_RATE as usize * 850 / 1000);
-    french_then_english.extend(sample("samples/en/hfc_female_medium.wav"));
+    french_then_english.extend(sample("en/hfc_female_medium"));
     let corrected = detect_and_transcribe(&session, &french_then_english);
     let guesses = corrected
         .iter()
@@ -369,7 +329,7 @@ fn detects_which_installed_language_is_spoken() {
     assert!(text.contains("is a meteorological phenomenon"), "{text}");
     assert_eq!(corrected.last(), Some(&TranscriptionEvent::Finished));
 
-    let spanish = detect_and_transcribe(&session, &after_silence("samples/es/davefx_medium.wav"));
+    let spanish = detect_and_transcribe(&session, &after_silence("es/davefx_medium"));
     assert_eq!(
         spanish,
         [TranscriptionEvent::Failed {
