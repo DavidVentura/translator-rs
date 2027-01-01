@@ -1,7 +1,8 @@
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use translator_core::api::{TranslatorError, TranslatorErrorKind};
+use translator_core::api::{LanguageCode, TranslatorError, TranslatorErrorKind};
 use translator_core::catalog::{
     AssetFileV2, CatalogSnapshot, FileRole, OcrFileKind, OcrPack, PackKind, PackRecord, PpocrScript,
 };
@@ -21,6 +22,33 @@ struct PpocrEngineKey {
     textline_orientation_path: Option<String>,
     ink: Option<PpocrInkSpec>,
     recognizers: Vec<(PpocrScript, String, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RecognizerDemand {
+    NoInstalledLanguage,
+    InstalledLanguage,
+}
+
+#[derive(Debug)]
+struct RecognizerCandidate {
+    demand: RecognizerDemand,
+    priority: i32,
+    spec: PpocrRecognizerSpec,
+}
+
+/// Packs can offer different models for one script, and share files with packs of other
+/// scripts. A model that is only on disk for another script's sake must not take over, so
+/// what the installed languages ask for comes before priority.
+fn best_per_script(mut candidates: Vec<RecognizerCandidate>) -> Vec<PpocrRecognizerSpec> {
+    candidates.sort_by_key(|c| {
+        (
+            c.spec.script.as_slug(),
+            std::cmp::Reverse((c.demand, c.priority)),
+        )
+    });
+    candidates.dedup_by_key(|c| c.spec.script);
+    candidates.into_iter().map(|c| c.spec).collect()
 }
 
 pub struct OcrEngine {
@@ -97,7 +125,16 @@ impl OcrEngine {
         let textline_orientation_path =
             best_present(det_pack, &FileRole::TextlineOrientation).map(|file| path_of(&file));
 
-        let mut specs = Vec::new();
+        let demanded_packs: HashSet<String> = snap
+            .availability_by_code
+            .iter()
+            .filter(|(_, availability)| availability.translator_files())
+            .filter_map(|(code, _)| {
+                catalog.ocr_pack_id_for_engine(&LanguageCode::from(code.as_str()), "ppocr")
+            })
+            .collect();
+
+        let mut candidates = Vec::new();
         for (pack_id, pack) in &catalog.packs {
             if !pack_installed(pack_id) {
                 continue;
@@ -123,18 +160,26 @@ impl OcrEngine {
                         .find(|keys| keys.priority == rec.priority)
                         .map(|keys| base.join(&keys.install_path))
                         .filter(|path| path.exists())?;
-                    Some((model_path, keys_path))
+                    Some((rec.priority, model_path, keys_path))
                 });
-            let Some((model_path, keys_path)) = pair else {
+            let Some((priority, model_path, keys_path)) = pair else {
                 continue;
             };
-            specs.push(PpocrRecognizerSpec {
-                script: *script,
-                model_path,
-                keys_path,
+            candidates.push(RecognizerCandidate {
+                demand: if demanded_packs.contains(pack_id) {
+                    RecognizerDemand::InstalledLanguage
+                } else {
+                    RecognizerDemand::NoInstalledLanguage
+                },
+                priority,
+                spec: PpocrRecognizerSpec {
+                    script: *script,
+                    model_path,
+                    keys_path,
+                },
             });
         }
-        specs.sort_by_key(|s| s.script.as_slug());
+        let specs = best_per_script(candidates);
 
         // Optional ink-matte model. Resolved via the detector pack's declared install
         // path (not det_path.parent() — det may be a different OCR version dir).
@@ -211,4 +256,60 @@ pub fn recognize_oriented(
         PpocrProfile::Live,
         canonical_quadrant,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use RecognizerDemand::{InstalledLanguage, NoInstalledLanguage};
+
+    fn candidate(
+        script: PpocrScript,
+        model: &str,
+        demand: RecognizerDemand,
+        priority: i32,
+    ) -> RecognizerCandidate {
+        RecognizerCandidate {
+            demand,
+            priority,
+            spec: PpocrRecognizerSpec {
+                script,
+                model_path: model.into(),
+                keys_path: "keys.txt".into(),
+            },
+        }
+    }
+
+    fn models(candidates: Vec<RecognizerCandidate>) -> Vec<(PpocrScript, String)> {
+        best_per_script(candidates)
+            .into_iter()
+            .map(|spec| (spec.script, spec.model_path.to_string_lossy().into_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn an_installed_language_upgrades_its_script() {
+        assert_eq!(
+            models(vec![
+                candidate(PpocrScript::Latin, "small", InstalledLanguage, 2),
+                candidate(PpocrScript::Latin, "tiny", InstalledLanguage, 1),
+            ]),
+            [(PpocrScript::Latin, "small".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_model_on_disk_for_another_script_does_not_take_over() {
+        assert_eq!(
+            models(vec![
+                candidate(PpocrScript::Latin, "small", NoInstalledLanguage, 2),
+                candidate(PpocrScript::Cj, "small", InstalledLanguage, 1),
+                candidate(PpocrScript::Latin, "tiny", InstalledLanguage, 1),
+            ]),
+            [
+                (PpocrScript::Cj, "small".to_string()),
+                (PpocrScript::Latin, "tiny".to_string())
+            ]
+        );
+    }
 }
