@@ -2,7 +2,7 @@ Global:
   model_name: PP-OCRv6_small_rec_@SCRIPT@
   debug: false
   use_gpu: true
-  epoch_num: 20
+  epoch_num: 10
   log_smooth_window: 20
   print_batch_step: 50
   save_model_dir: @REC_DIR@/output/@SCRIPT@_rec

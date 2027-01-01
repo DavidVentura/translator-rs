@@ -23,7 +23,7 @@ PY="$VENV/bin/python"
 N_WORKERS=${N_WORKERS:-20}
 N_PER=${N_PER:-15000}                        # 20 * 15000 = 300K lines
 VAL_N=${VAL_N:-8000}
-EPOCHS=${EPOCHS:-20}
+EPOCHS=${EPOCHS:-10}
 BS=${BS:-512}
 
 CORPUS=${SCRIPT}_corpus.txt
