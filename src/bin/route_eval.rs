@@ -49,7 +49,6 @@ const RECOGNIZER_SCRIPTS: &[PpocrScript] = &[
     PpocrScript::Cyrillic,
     PpocrScript::Devanagari,
     PpocrScript::El,
-    PpocrScript::Eslav,
     PpocrScript::Georgian,
     PpocrScript::Hebrew,
     PpocrScript::Indic,
@@ -66,7 +65,7 @@ const RECOGNIZER_SCRIPTS: &[PpocrScript] = &[
 /// The Unicode scripts a recognizer exists to read, beyond Latin.
 fn reads(recognizer: PpocrScript, script: Script) -> bool {
     match recognizer {
-        PpocrScript::Cyrillic | PpocrScript::Eslav => script == Script::Cyrillic,
+        PpocrScript::Cyrillic => script == Script::Cyrillic,
         PpocrScript::Amharic => script == Script::Ethiopic,
         PpocrScript::Arabic => script == Script::Arabic,
         PpocrScript::Armenian => script == Script::Armenian,
@@ -96,12 +95,7 @@ fn reads(recognizer: PpocrScript, script: Script) -> bool {
 fn class_matches(class: PpocrScriptClass, label: PpocrScript) -> bool {
     recognizers_for_class(class)
         .iter()
-        .any(|&script| same_family(script, label))
-}
-
-fn same_family(a: PpocrScript, b: PpocrScript) -> bool {
-    let cyrillic = |s| matches!(s, PpocrScript::Cyrillic | PpocrScript::Eslav);
-    a == b || (cyrillic(a) && cyrillic(b))
+        .any(|&script| script == label)
 }
 
 #[derive(Default)]
@@ -286,7 +280,7 @@ fn main() {
                     .find(|(s, _)| *s == label)
                     .map(|(_, t)| t[i].as_str())
                     .unwrap_or(latin_lines[i].text.as_str());
-                if same_family(route, label) {
+                if route == label {
                     tally.correct += 1;
                     if verbose {
                         failures.push(format!(

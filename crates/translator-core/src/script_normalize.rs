@@ -1,12 +1,12 @@
 //! Post-OCR repair for Cyrillic/Latin script confusion.
 //!
-//! PP-OCR's `cyrillic` and `eslav` recognizers can decode an ambiguous glyph as
+//! PP-OCR's `cyrillic` recognizer can decode an ambiguous glyph as
 //! the Latin twin (e.g. `A` instead of `А`, `O` instead of `О`) even when the
 //! surrounding word is clearly Cyrillic. The leaked Latin codepoint breaks
 //! downstream language detection and translation — "ОПAСНО" with a Latin `A`
 //! looks like a junk mixed-script token instead of Russian "ОПАСНО".
 //!
-//! The reverse happens too: a Latin word read by the same recognizers can come
+//! The reverse happens too: a Latin word read by the same recognizer can come
 //! out with a Cyrillic twin inside it ("Onа" with a Cyrillic `а`), which breaks
 //! translation of that word the same way.
 //!

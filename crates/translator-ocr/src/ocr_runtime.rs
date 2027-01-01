@@ -583,7 +583,7 @@ fn still_ppocr_lines_to_blocks(
 }
 
 /// Map a script class to the best installed PPOCR recognizer script. Tries the
-/// specialist first (Eslav for Cyrillic), then a general fallback. Returns `None`
+/// specialist first (Vietnamese before Latin), then a general fallback. Returns `None`
 /// when nothing applicable is installed.
 fn ppocr_script_for_class(ppocr: &PpocrEngine, class: PpocrScriptClass) -> Option<PpocrScript> {
     let installed: std::collections::HashSet<PpocrScript> = ppocr.installed_scripts().collect();
@@ -601,7 +601,7 @@ pub fn recognizers_for_class(class: PpocrScriptClass) -> &'static [PpocrScript] 
         PpocrScriptClass::Chinese
         | PpocrScriptClass::Japanese
         | PpocrScriptClass::ChineseOrJapanese => &[PpocrScript::Cj],
-        PpocrScriptClass::Cyrillic => &[PpocrScript::Eslav, PpocrScript::Cyrillic],
+        PpocrScriptClass::Cyrillic => &[PpocrScript::Cyrillic],
         PpocrScriptClass::Devanagari => &[PpocrScript::Devanagari],
         PpocrScriptClass::Georgian => &[PpocrScript::Georgian],
         PpocrScriptClass::Greek => &[PpocrScript::El],
@@ -1469,7 +1469,7 @@ mod tests {
         lines.extend([&[(Armenian, 0.9)][..], &[(Cyrillic, 0.8)][..]]);
         let routed = route(&lines);
         assert!(routed[..10].iter().all(|s| *s == PpocrScript::Latin));
-        assert_eq!(routed[10..], [PpocrScript::Armenian, PpocrScript::Eslav]);
+        assert_eq!(routed[10..], [PpocrScript::Armenian, PpocrScript::Cyrillic]);
     }
 
     #[test]
@@ -1484,7 +1484,7 @@ mod tests {
             &[],
             &[(Thai, 0.9)],
         ]);
-        let cyrillic = PpocrScript::Eslav;
+        let cyrillic = PpocrScript::Cyrillic;
         assert_eq!(
             routed,
             [

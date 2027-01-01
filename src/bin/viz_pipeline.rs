@@ -57,7 +57,7 @@ options:
                        (default: the matte ink.mnn in the model dir, if present)
   --docaligner <path>  DocAligner .onnx (default: ~/AndroidStudioProjects/bucket/support/1/docaligner_lcnet050.onnx)
   --script <slug>      recognizer script: latin, cyrillic, arabic, devanagari,
-                       korean, el, eslav, ta, te, th (default: latin)
+                       korean, el, ta, te, th (default: latin)
   --font <path>        TTF for overlay labels (default: DejaVuSans)
   --rotate <dir>       rotate input before processing: cw|ccw|180 (default: none)
   --stages <a,b,...>   comma-separated stages to run (default: all available)
@@ -226,7 +226,6 @@ fn script_from_slug(slug: &str) -> Option<PpocrScript> {
         "cyrillic" => PpocrScript::Cyrillic,
         "devanagari" => PpocrScript::Devanagari,
         "el" => PpocrScript::El,
-        "eslav" => PpocrScript::Eslav,
         "armenian" => PpocrScript::Armenian,
         "georgian" => PpocrScript::Georgian,
         "hebrew" => PpocrScript::Hebrew,

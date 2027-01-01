@@ -339,8 +339,6 @@ impl OcrEngine {
 ///
 /// One PPOCR recognizer model covers every language that uses the script.
 /// `Cj` is the shared Chinese + Japanese model (Korean uses its own).
-/// `Eslav` is the East-Slavic specialization (be/ru/uk); `Cyrillic` is the
-/// non-East-Slavic Cyrillic fallback (bg/sr).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PpocrScript {
     /// Amharic and Tigrinya.
@@ -352,7 +350,6 @@ pub enum PpocrScript {
     Cyrillic,
     Devanagari,
     El,
-    Eslav,
     /// Georgian. Mkhedruli plus Mtavruli, which is a separate codepoint block rather
     /// than a case styling, so the recognizer emits whichever the page carries. The
     /// script is unicameral — case applies to a whole run, never to a leading letter.
@@ -387,7 +384,6 @@ impl PpocrScript {
             PpocrScript::Cyrillic => "cyrillic",
             PpocrScript::Devanagari => "devanagari",
             PpocrScript::El => "el",
-            PpocrScript::Eslav => "eslav",
             PpocrScript::Georgian => "georgian",
             PpocrScript::Hebrew => "hebrew",
             PpocrScript::Indic => "indic",
@@ -412,7 +408,6 @@ impl PpocrScript {
             "cyrillic" => Some(PpocrScript::Cyrillic),
             "devanagari" => Some(PpocrScript::Devanagari),
             "el" => Some(PpocrScript::El),
-            "eslav" => Some(PpocrScript::Eslav),
             "georgian" => Some(PpocrScript::Georgian),
             "hebrew" => Some(PpocrScript::Hebrew),
             "indic" => Some(PpocrScript::Indic),
