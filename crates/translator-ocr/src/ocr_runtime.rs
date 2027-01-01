@@ -1026,42 +1026,62 @@ fn plan_piece_sources(
         .collect()
 }
 
+/// Fewer letters than this are more likely an icon read as a letter than a text worth a download.
+const MIN_LETTERS_TO_REPORT_MISSING: usize = 3;
+
+/// Whether `text` is enough to say that the image is in its language. One CJK character can be a
+/// whole word.
+fn is_reportable_text(text: &str) -> bool {
+    match Script::dominant(text) {
+        None => false,
+        Some(Script::Han | Script::Hiragana | Script::Katakana | Script::Hangul) => true,
+        Some(_) => {
+            text.chars().filter(|c| c.is_alphabetic()).count() >= MIN_LETTERS_TO_REPORT_MISSING
+        }
+    }
+}
+
 /// The language a still image is reported as read in: the translated language covering the most
 /// text. An image with nothing to translate is an error unless all of its detected text already
 /// is the target, and a detected language without models is reported as missing so the user can
-/// download it.
+/// download it, if the image has enough text in it.
 fn image_source_code(
     block_texts: &[String],
     routes: &[PieceSource],
     target: &LanguageCode,
 ) -> Result<LanguageCode, TranslatorError> {
-    let most_text = |pick: fn(&PieceSource) -> Option<&LanguageCode>| {
-        let mut chars_by_code: Vec<(&LanguageCode, usize)> = Vec::new();
+    let text_by_code = |pick: fn(&PieceSource) -> Option<&LanguageCode>| {
+        let mut text_by_code: Vec<(LanguageCode, String)> = Vec::new();
         for (text, route) in block_texts.iter().zip(routes) {
             let Some(code) = pick(route) else {
                 continue;
             };
-            let chars = text.chars().count();
-            match chars_by_code.iter_mut().find(|(c, _)| *c == code) {
-                Some((_, total)) => *total += chars,
-                None => chars_by_code.push((code, chars)),
+            match text_by_code.iter_mut().find(|(c, _)| c == code) {
+                Some((_, all)) => all.push_str(text),
+                None => text_by_code.push((code.clone(), text.clone())),
             }
         }
-        chars_by_code
-            .into_iter()
-            .max_by_key(|(_, chars)| *chars)
-            .map(|(code, _)| code.clone())
+        text_by_code
     };
-    if let Some(code) = most_text(|r| match r {
+    let translated = text_by_code(|r| match r {
         PieceSource::Translate(code) => Some(code),
         _ => None,
-    }) {
+    });
+    if let Some((code, _)) = translated
+        .into_iter()
+        .max_by_key(|(_, text)| text.chars().count())
+    {
         return Ok(code);
     }
-    if let Some(code) = most_text(|r| match r {
+    let missing = text_by_code(|r| match r {
         PieceSource::NotInstalled(code) => Some(code),
         _ => None,
-    }) {
+    });
+    if let Some((code, _)) = missing
+        .into_iter()
+        .filter(|(_, text)| is_reportable_text(text))
+        .max_by_key(|(_, text)| text.chars().count())
+    {
         return Err(TranslatorError::missing_asset(format!(
             "no installed translation for {}->{}",
             code.as_str(),
@@ -1610,6 +1630,31 @@ mod tests {
         let blocks = texts(&["hello there", "1234"]);
         let routes = vec![PieceSource::Target, PieceSource::Undetected];
         assert_eq!(image_source_code(&blocks, &routes, &en()).unwrap(), en());
+    }
+
+    #[test]
+    fn stray_letter_of_an_uninstalled_language_is_not_reported_missing() {
+        let blocks = texts(&["Spanish Italian English", "ස"]);
+        let routes = vec![
+            PieceSource::Target,
+            PieceSource::NotInstalled(LanguageCode::from("si")),
+        ];
+        assert_eq!(image_source_code(&blocks, &routes, &en()).unwrap(), en());
+    }
+
+    #[test]
+    fn short_text_of_an_uninstalled_language_is_reported_missing() {
+        for (code, pieces) in [
+            ("si", ["සිං", "හල"]),
+            ("he", ["ש", "לום"]),
+            ("zh", ["口", "1"]),
+        ] {
+            let blocks = texts(&["Spanish Italian English", pieces[0], pieces[1]]);
+            let missing = PieceSource::NotInstalled(LanguageCode::from(code));
+            let routes = vec![PieceSource::Target, missing.clone(), missing];
+            let err = image_source_code(&blocks, &routes, &en()).unwrap_err();
+            assert!(err.is_missing_asset(), "{code}: {}", err.message);
+        }
     }
 
     #[test]
