@@ -343,8 +343,11 @@ impl OcrEngine {
 /// non-East-Slavic Cyrillic fallback (bg/sr).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PpocrScript {
+    /// Amharic and Tigrinya.
+    Amharic,
     Arabic,
     Armenian,
+    Burmese,
     Cj,
     Cyrillic,
     Devanagari,
@@ -362,6 +365,8 @@ pub enum PpocrScript {
     Indic,
     /// Merged Punjabi (Gurmukhi) + Odia + Sinhala recognizer.
     Indic2,
+    /// Merged Khmer + Lao recognizer.
+    KhmerLao,
     Korean,
     Latin,
     Ta,
@@ -372,8 +377,10 @@ pub enum PpocrScript {
 impl PpocrScript {
     pub fn as_slug(&self) -> &'static str {
         match self {
+            PpocrScript::Amharic => "amharic",
             PpocrScript::Arabic => "arabic",
             PpocrScript::Armenian => "armenian",
+            PpocrScript::Burmese => "burmese",
             PpocrScript::Cj => "cj",
             PpocrScript::Cyrillic => "cyrillic",
             PpocrScript::Devanagari => "devanagari",
@@ -383,6 +390,7 @@ impl PpocrScript {
             PpocrScript::Hebrew => "hebrew",
             PpocrScript::Indic => "indic",
             PpocrScript::Indic2 => "indic2",
+            PpocrScript::KhmerLao => "khmer_lao",
             PpocrScript::Korean => "korean",
             PpocrScript::Latin => "latin",
             PpocrScript::Ta => "ta",
@@ -393,8 +401,10 @@ impl PpocrScript {
 
     pub fn from_slug(value: &str) -> Option<Self> {
         match value {
+            "amharic" => Some(PpocrScript::Amharic),
             "arabic" => Some(PpocrScript::Arabic),
             "armenian" => Some(PpocrScript::Armenian),
+            "burmese" => Some(PpocrScript::Burmese),
             "cj" => Some(PpocrScript::Cj),
             "cyrillic" => Some(PpocrScript::Cyrillic),
             "devanagari" => Some(PpocrScript::Devanagari),
@@ -404,6 +414,7 @@ impl PpocrScript {
             "hebrew" => Some(PpocrScript::Hebrew),
             "indic" => Some(PpocrScript::Indic),
             "indic2" => Some(PpocrScript::Indic2),
+            "khmer_lao" => Some(PpocrScript::KhmerLao),
             "korean" => Some(PpocrScript::Korean),
             "latin" => Some(PpocrScript::Latin),
             "ta" => Some(PpocrScript::Ta),

@@ -98,7 +98,8 @@ echo "train=$(wc -l < "$DATA_DIR/train_list.txt") val=$(wc -l < "$DATA_DIR/val_l
 
 echo "=== [6/6] fine-tune (detached; tail -f $REC_DIR/train.log) ==="
 CONFIG="$REC_DIR/${SCRIPT}_finetune.yml"
-sed -e "s|@SCRIPT@|$SCRIPT|g" -e "s|@REC_DIR@|$REC_DIR|g" -e "s|@DATA_DIR@|$DATA_DIR|g" paddle/finetune.yml > "$CONFIG"
+WIDTH=$("$PY" -c "import script; print(int(320 * script.load('$SCRIPT').stretch))")
+sed -e "s|@WIDTH@|$WIDTH|g" -e "s|@SCRIPT@|$SCRIPT|g" -e "s|@REC_DIR@|$REC_DIR|g" -e "s|@DATA_DIR@|$DATA_DIR|g" paddle/finetune.yml > "$CONFIG"
 cd "$PADDLEOCR_DIR"
 nohup "$PY" tools/train.py -c "$CONFIG" \
   -o Global.epoch_num="$EPOCHS" Global.save_epoch_step=5 \

@@ -27,11 +27,14 @@ fn contour_points(c: &[f32]) -> Vec<(f32, f32)> {
 
 fn script_from_slug(s: &str) -> Option<PpocrScript> {
     Some(match s {
+        "amharic" => PpocrScript::Amharic,
         "armenian" => PpocrScript::Armenian,
+        "burmese" => PpocrScript::Burmese,
         "georgian" => PpocrScript::Georgian,
         "hebrew" => PpocrScript::Hebrew,
         "indic" => PpocrScript::Indic,
         "indic2" => PpocrScript::Indic2,
+        "khmer_lao" => PpocrScript::KhmerLao,
         "latin" => PpocrScript::Latin,
         "arabic" => PpocrScript::Arabic,
         "cyrillic" => PpocrScript::Cyrillic,

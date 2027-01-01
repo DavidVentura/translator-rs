@@ -219,7 +219,9 @@ fn expand_tilde(s: &str) -> PathBuf {
 
 fn script_from_slug(slug: &str) -> Option<PpocrScript> {
     Some(match slug {
+        "amharic" => PpocrScript::Amharic,
         "arabic" => PpocrScript::Arabic,
+        "burmese" => PpocrScript::Burmese,
         "cj" => PpocrScript::Cj,
         "cyrillic" => PpocrScript::Cyrillic,
         "devanagari" => PpocrScript::Devanagari,
@@ -230,6 +232,7 @@ fn script_from_slug(slug: &str) -> Option<PpocrScript> {
         "hebrew" => PpocrScript::Hebrew,
         "indic" => PpocrScript::Indic,
         "indic2" => PpocrScript::Indic2,
+        "khmer_lao" => PpocrScript::KhmerLao,
         "korean" => PpocrScript::Korean,
         "latin" => PpocrScript::Latin,
         "ta" => PpocrScript::Ta,

@@ -41,8 +41,10 @@ const MAX_IMAGE_SIZE: u32 = 1400;
 const MIN_SCRIPT_LETTERS: usize = 2;
 
 const RECOGNIZER_SCRIPTS: &[PpocrScript] = &[
+    PpocrScript::Amharic,
     PpocrScript::Arabic,
     PpocrScript::Armenian,
+    PpocrScript::Burmese,
     PpocrScript::Cj,
     PpocrScript::Cyrillic,
     PpocrScript::Devanagari,
@@ -52,6 +54,7 @@ const RECOGNIZER_SCRIPTS: &[PpocrScript] = &[
     PpocrScript::Hebrew,
     PpocrScript::Indic,
     PpocrScript::Indic2,
+    PpocrScript::KhmerLao,
     PpocrScript::Korean,
     PpocrScript::Latin,
     PpocrScript::Ta,
@@ -63,13 +66,16 @@ const RECOGNIZER_SCRIPTS: &[PpocrScript] = &[
 fn reads(recognizer: PpocrScript, script: Script) -> bool {
     match recognizer {
         PpocrScript::Cyrillic | PpocrScript::Eslav => script == Script::Cyrillic,
+        PpocrScript::Amharic => script == Script::Ethiopic,
         PpocrScript::Arabic => script == Script::Arabic,
         PpocrScript::Armenian => script == Script::Armenian,
+        PpocrScript::Burmese => script == Script::Myanmar,
         PpocrScript::Devanagari => script == Script::Devanagari,
         PpocrScript::Cj => matches!(script, Script::Han | Script::Hiragana | Script::Katakana),
         PpocrScript::El => script == Script::Greek,
         PpocrScript::Georgian => script == Script::Georgian,
         PpocrScript::Hebrew => script == Script::Hebrew,
+        PpocrScript::KhmerLao => matches!(script, Script::Khmer | Script::Lao),
         PpocrScript::Korean => script == Script::Hangul,
         PpocrScript::Th => script == Script::Thai,
         PpocrScript::Ta => script == Script::Tamil,

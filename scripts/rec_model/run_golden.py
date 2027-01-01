@@ -22,7 +22,8 @@ from script import load
 
 # Photo directories of a script, when it is not a single one named after it.
 FAMILIES = {"armenian": ["armenian", "armenian_zoo"], "indic": ["bengali", "gujarati", "kannada", "malayalam"],
-            "indic2": ["punjabi", "odia", "sinhala"]}
+            "indic2": ["punjabi", "odia", "sinhala"],
+            "khmer_lao": ["khmer", "lao"]}
 LOOKALIKES = {}
 HERE = os.path.dirname(os.path.abspath(__file__))
 GOLDEN_EVAL = os.path.normpath(os.path.join(HERE, "../../target/debug/golden_eval"))

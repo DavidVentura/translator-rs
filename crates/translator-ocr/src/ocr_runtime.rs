@@ -593,7 +593,7 @@ fn ppocr_script_for_class(ppocr: &PpocrEngine, class: PpocrScriptClass) -> Optio
         .copied()
 }
 
-/// The recognizers that read a script, best first. Empty for scripts nothing reads yet.
+/// The recognizers that read a script, best first.
 pub fn recognizers_for_class(class: PpocrScriptClass) -> &'static [PpocrScript] {
     match class {
         PpocrScriptClass::Arabic => &[PpocrScript::Arabic],
@@ -618,10 +618,9 @@ pub fn recognizers_for_class(class: PpocrScriptClass) -> &'static [PpocrScript] 
         PpocrScriptClass::Telugu => &[PpocrScript::Te],
         PpocrScriptClass::Thai => &[PpocrScript::Th],
         PpocrScriptClass::Latin => &[PpocrScript::Latin],
-        PpocrScriptClass::Ethiopic
-        | PpocrScriptClass::Khmer
-        | PpocrScriptClass::Lao
-        | PpocrScriptClass::Myanmar => &[],
+        PpocrScriptClass::Ethiopic => &[PpocrScript::Amharic],
+        PpocrScriptClass::Khmer | PpocrScriptClass::Lao => &[PpocrScript::KhmerLao],
+        PpocrScriptClass::Myanmar => &[PpocrScript::Burmese],
     }
 }
 

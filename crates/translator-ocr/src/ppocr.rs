@@ -511,6 +511,31 @@ pub struct PpocrRecognizer {
     sessions: Vec<Mutex<MnnSession>>,
     charset: Vec<char>,
     pool: ThreadPool,
+    stretch: StripStretch,
+}
+
+/// How much wider than natural a recognizer gets its strips. It emits at most one character per
+/// 8 columns, and scripts that stack marks fit more than that in a strip of natural width.
+/// The models are trained on stretched strips too: `stretch` in scripts/rec_model/script_defs.
+/// Real boxes leave more room around the text than training strips, so more can read better here.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StripStretch(f32);
+
+impl StripStretch {
+    fn of(script: PpocrScript) -> Self {
+        match script {
+            PpocrScript::Burmese => Self(1.75),
+            PpocrScript::KhmerLao => Self(1.5),
+            _ => Self(1.0),
+        }
+    }
+
+    /// The strip's width once it is `REC_TARGET_HEIGHT` tall.
+    fn strip_width(self, image: &DynamicImage) -> u32 {
+        let (w, h) = image.dimensions();
+        let scale = REC_TARGET_HEIGHT as f32 * self.0 / h as f32;
+        (w as f32 * scale).round().max(1.0) as u32
+    }
 }
 
 pub(crate) enum PpocrScriptClassifier {
@@ -954,6 +979,7 @@ impl PpocrEngine {
         let fresh = Arc::new(PpocrRecognizer::load(
             &slot.spec.model_path,
             &slot.spec.keys_path,
+            StripStretch::of(script),
         )?);
         Ok(Arc::clone(slot.loaded.get_or_init(|| fresh)))
     }
@@ -1349,10 +1375,7 @@ impl PpocrEngine {
         for (script, mut indices) in grouped {
             let recognizer = self.recognizer(script)?;
             indices.sort_unstable_by_key(|&idx| {
-                let (w, h) = rec_chunks[idx].image.dimensions();
-                let sw = ((w as f32 * REC_TARGET_HEIGHT as f32 / h as f32)
-                    .round()
-                    .max(1.0)) as usize;
+                let sw = recognizer.stretch.strip_width(&rec_chunks[idx].image) as usize;
                 (sw + REC_WIDTH_BUCKET - 1) / REC_WIDTH_BUCKET * REC_WIDTH_BUCKET
             });
             let timings_us = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
@@ -1557,6 +1580,23 @@ pub(crate) fn reverse_visual_to_logical(text: &str) -> String {
         units.push(ltr_run);
     }
     units.into_iter().rev().collect()
+}
+
+#[cfg(test)]
+mod strip_stretch_tests {
+    use super::{DynamicImage, PpocrScript, StripStretch};
+
+    fn width_of(script: PpocrScript) -> u32 {
+        StripStretch::of(script).strip_width(&DynamicImage::new_rgb8(200, 96))
+    }
+
+    #[test]
+    fn only_dense_stacked_scripts_are_widened() {
+        assert_eq!(width_of(PpocrScript::Latin), 100);
+        assert_eq!(width_of(PpocrScript::Amharic), 100);
+        assert_eq!(width_of(PpocrScript::Burmese), 175);
+        assert_eq!(width_of(PpocrScript::KhmerLao), 150);
+    }
 }
 
 #[cfg(test)]
@@ -1936,7 +1976,7 @@ struct DetBox {
 
 impl PpocrDetector {
     fn load(model_path: &Path, threading: Threading) -> Result<Self, TranslatorError> {
-        let session = MnnSession::load(model_path, threading)?;
+        let session = MnnSession::load_conv(model_path, threading)?;
         let probe = vec![0.0f32; 3 * 64 * 64];
         let (_, out_shape) = session.run(&probe, &[1, 3, 64, 64])?;
         if out_shape.len() < 4 {
@@ -2612,7 +2652,11 @@ struct SplitCrop {
 }
 
 impl PpocrRecognizer {
-    fn load(model_path: &Path, keys_path: &Path) -> Result<Self, TranslatorError> {
+    fn load(
+        model_path: &Path,
+        keys_path: &Path,
+        stretch: StripStretch,
+    ) -> Result<Self, TranslatorError> {
         let mut sessions = Vec::with_capacity(REC_PARALLELISM);
         for _ in 0..REC_PARALLELISM {
             sessions.push(Mutex::new(MnnSession::load(model_path, Threading::Single)?));
@@ -2632,6 +2676,7 @@ impl PpocrRecognizer {
             sessions,
             charset,
             pool,
+            stretch,
         })
     }
 
@@ -2645,9 +2690,7 @@ impl PpocrRecognizer {
     ) -> Result<RecResult, TranslatorError> {
         let t_pre = Instant::now();
         let target_h = REC_TARGET_HEIGHT as usize;
-        let (orig_w, orig_h) = image.dimensions();
-        let scale = REC_TARGET_HEIGHT as f32 / orig_h as f32;
-        let sw = ((orig_w as f32 * scale).round().max(1.0)) as u32;
+        let sw = self.stretch.strip_width(image);
 
         let resized = image.resize_exact(sw, REC_TARGET_HEIGHT, FilterType::Triangle);
         let rgb = resized.to_rgb8();

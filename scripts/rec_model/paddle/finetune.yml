@@ -21,7 +21,7 @@ Global:
   use_space_char: true
   distributed: false
   save_res_path: @REC_DIR@/output/predicts_@SCRIPT@.txt
-  d2s_train_image_shape: [3, 48, 320]
+  d2s_train_image_shape: [3, 48, @WIDTH@]
   # Mixed precision for the next round (bf16 is native on Blackwell / 50-series).
   # bf16 keeps fp32 exponent range, so no loss scaling is needed. The first run
   # trained fp32; this ~1.5-2x's the attention-heavy LightSVTR + NRTR heads.
@@ -96,7 +96,7 @@ Train:
     - RecConAug:
         prob: 0.5
         ext_data_num: 0
-        image_shape: [48, 320, 3]
+        image_shape: [48, @WIDTH@, 3]
         max_text_length: *max_text_length
     - RecAug:
         # tia (MLS text-distortion) warp is pure-Python per-pixel and ate ~85% of
@@ -114,7 +114,9 @@ Train:
         - valid_ratio
   sampler:
     name: MultiScaleSampler
-    scales: [[320, 32], [320, 48], [320, 64]]
+    # None below the 48 px used at inference: a strip gets narrower with its height, and dense
+    # stacked scripts then have more characters than CTC steps.
+    scales: [[@WIDTH@, 48], [@WIDTH@, 64]]
     first_bs: &bs 512
     fix_bs: false
     divided_factor: [8, 16]
@@ -138,7 +140,7 @@ Eval:
     - MultiLabelEncode:
         gtc_encode: NRTRLabelEncode
     - RecResizeImg:
-        image_shape: [3, 48, 320]
+        image_shape: [3, 48, @WIDTH@]
     - KeepKeys:
         keep_keys:
         - image

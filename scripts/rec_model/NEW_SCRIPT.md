@@ -479,8 +479,10 @@ A line is cut to `recgen.MAX_LABEL_LEN` (25), which matches `max_text_length` in
 config. `recgen.STRIP_HEIGHT` (48) matches `REC_TARGET_HEIGHT` in
 `crates/translator-ocr/src/ppocr.rs`, so generated strips are drop-in.
 
-**Not supported yet: scripts without spaces between words** (Khmer, Lao, Burmese). Cutting,
-word picking and the two-word minimum in `Script.clean` all split on spaces.
+Scripts without spaces between words (Khmer, Lao, Burmese) set `syllable`, a pattern for one
+syllable. Lines are then cut and joined at syllables instead of words. Scripts that fit more
+characters in a strip than it has CTC steps also set `stretch`, and need an entry in
+`StripStretch` in `ppocr.rs`, which can be a little wider: try a few on real photos.
 
 Backgrounds, ink colours, geometric warp, degradation and the legibility gate live in
 `recgen.py`. A new script should need none of it changed.
@@ -555,8 +557,8 @@ missing font pool costs seconds rather than an hour.
 | `epoch_num` | **20** | Synthetic val saturates around epoch 7, and the cosine-LR tail from 10 to 20 is what teaches styled and low-quality text. Hebrew banners read correctly only at epoch 20. |
 | `use_amp` / `amp_level` / `amp_dtype` | `true` / `O2` / `bfloat16` | bf16 keeps fp32 exponent range, so no loss scaling. Native on Blackwell. Set `use_dynamic_loss_scaling: false`. |
 | Optimizer | Adam (0.9, 0.999), Cosine LR 3e-4, `warmup_epoch: 2`, L2 3e-5 | Mirrors the paper's rec recipe. |
-| `d2s_train_image_shape` | `[3, 48, 320]` | Height 48 matches `REC_TARGET_HEIGHT` in `ppocr.rs`. |
-| `MultiScaleSampler.scales` | `[[320,32],[320,48],[320,64]]` | Multi-scale training augmentation. Inference height is always 48. |
+| `d2s_train_image_shape` | `[3, 48, 320 × stretch]` | Height 48 matches `REC_TARGET_HEIGHT` in `ppocr.rs`. |
+| `MultiScaleSampler.scales` | `[[320,48],[320,64]]`, widths × stretch | Multi-scale training augmentation. Inference height is always 48. |
 | `max_text_length` | 25 | Must match `recgen.MAX_LABEL_LEN`. |
 | `use_space_char` | `true` | Appends space as the last class; `keys.txt` must not contain it. |
 | `RecAug.tia_prob` | **0.0** | PaddleOCR's tia MLS warp is pure-Python per-pixel and ate ~85% of dataloader CPU on the vast container. The generator already supplies cheap vectorized cv2 warp geometry via `synth_core.warp_maps`. |

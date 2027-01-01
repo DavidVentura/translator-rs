@@ -39,6 +39,8 @@ from synth_core import apply_warp, legible, warp_maps  # noqa: E402
 
 STRIP_HEIGHT = 48
 MAX_LABEL_LEN = 25
+# The recognizer emits at most one character for each of these columns.
+COLUMNS_PER_STEP = 8
 
 
 @dataclass
@@ -56,10 +58,15 @@ class Spec:
     # caps shapes under lowercase labels. Applied to coverage and to the shaped text
     # together, so font choice and rasterization cannot disagree.
     font_remap: dict[str, tuple[tuple[str, str | None], ...]] = field(default_factory=dict)
+    # {font_path: pieces of text the face draws wrongly}. It is not used for a line with one.
+    font_skips: dict[str, tuple[str, ...]] = field(default_factory=dict)
     # {font_path: weight} for picking a face, None to pick every file equally often.
     font_weights: dict[str, float] | None = None
     # Share of short lines set with wide letter spacing, as on road signs.
     tracked_frac: float = 0.0
+    # How much wider than natural the strips are, for scripts with more characters in a width
+    # than CTC has steps. The app stretches its strips too.
+    stretch: float = 1.0
     # Labels are in visual order, right to left, so what follows a line is on its left.
     visual_rtl: bool = False
 
@@ -117,9 +124,13 @@ def _as_drawn(spec: "Spec", path: str, text: str) -> str:
     return text.translate({ord(a): b for a, b in remap}) if remap else text
 
 
+def _usable(text: str, spec: "Spec") -> list[str]:
+    return [p for p in spec.fonts if not any(piece in text for piece in spec.font_skips.get(p, ()))]
+
+
 def fonts_for(text: str, spec: "Spec") -> list[str]:
     need = set(map(ord, text)) - {0x20}
-    return [p for p in spec.fonts if need <= _draws(spec, p)]
+    return [p for p in _usable(text, spec) if need <= _draws(spec, p)]
 
 
 def _pick(fonts: list[str], spec: "Spec", rng: random.Random) -> str:
@@ -154,9 +165,10 @@ def plan_runs(text: str, spec: "Spec", rng: random.Random) -> list[tuple[str, st
         return [(_as_drawn(spec, font, text), font)]
 
     remaining = set(map(ord, text)) - {0x20}
+    usable = _usable(text, spec)
     chosen: list[str] = []
     while remaining and len(chosen) < MAX_FALLBACK_FONTS:
-        gains = [(len(_draws(spec, p) & remaining), p) for p in spec.fonts if p not in chosen]
+        gains = [(len(_draws(spec, p) & remaining), p) for p in usable if p not in chosen]
         best = max(g for g, _ in gains)
         if best == 0:
             return None
@@ -180,6 +192,23 @@ def plan_runs(text: str, spec: "Spec", rng: random.Random) -> list[tuple[str, st
         else:
             runs.append((ch, font))
     return [(_as_drawn(spec, f, t), f) for t, f in runs]
+
+
+DOTTED_CIRCLE = "\u25cc"
+
+
+def _malformed(path: str, text: str, glyphs: list[int]) -> bool:
+    """Whether HarfBuzz drew a dotted circle, its sign for marks in an impossible order."""
+    circle = _ft_face(path).get_char_index(ord(DOTTED_CIRCLE))
+    return bool(circle) and DOTTED_CIRCLE not in text and circle in glyphs
+
+
+def well_formed(text: str, path: str) -> bool:
+    buf = hb.Buffer()
+    buf.add_str(text)
+    buf.guess_segment_properties()
+    hb.shape(_hb_font(path), buf)
+    return not _malformed(path, text, [i.codepoint for i in buf.glyph_infos])
 
 
 def shape_render(runs: list[tuple[str, str]], px: int, rng: random.Random | None, reorder: bool,
@@ -212,7 +241,8 @@ def shape_marked(runs: list[tuple[str, str]], px: int, rng: random.Random | None
             buf.direction = "ltr"
         hb.shape(hbfont, buf, {"liga": False, "clig": False} if tracking else None)
         infos, poss = buf.glyph_infos, buf.glyph_positions
-        if any(i.codepoint == 0 for i in infos):
+        glyphs = [i.codepoint for i in infos]
+        if 0 in glyphs or _malformed(font_path, run_text, glyphs):
             return None
         advances = []
         for info, pos in zip(infos, poss):
@@ -226,12 +256,8 @@ def shape_marked(runs: list[tuple[str, str]], px: int, rng: random.Random | None
         shaped.append((font_path, infos, poss, advances))
 
     pad = max(4, px // 6)
-    width = sum(a for _, _, _, advs in shaped for a in advs) // 64 + 2 * pad
-    height = int(px * 1.7)
-    baseline = int(px * 1.3)
-    canvas = np.zeros((height, width), np.float32)
-    x = pad * 64
-    marks = []
+    x = 0
+    inked = []  # (glyph coverage, left edge, top edge above the baseline, character)
     for (run_text, _), (font_path, infos, poss, advances) in zip(runs, shaped):
         ft = _ft_face(font_path)
         ft.set_pixel_sizes(0, px)
@@ -241,14 +267,24 @@ def shape_marked(runs: list[tuple[str, str]], px: int, rng: random.Random | None
             gw, gh = bm.width, bm.rows
             if gw and gh:
                 glyph = np.asarray(bm.buffer, np.uint8).reshape(gh, gw).astype(np.float32) / 255.0
-                gx = (x + pos.x_offset) // 64 + ft.glyph.bitmap_left
-                gy = baseline - ft.glyph.bitmap_top - pos.y_offset // 64
-                y0, x0 = max(0, gy), max(0, gx)
-                y1, x1 = min(height, gy + gh), min(width, gx + gw)
-                if y1 > y0 and x1 > x0:
-                    marks.append((x0, x1, run_text[info.cluster]))
-                    canvas[y0:y1, x0:x1] = np.maximum(canvas[y0:y1, x0:x1], glyph[y0 - gy:y1 - gy, x0 - gx:x1 - gx])
+                inked.append((glyph, (x + pos.x_offset) // 64 + ft.glyph.bitmap_left,
+                              -ft.glyph.bitmap_top - pos.y_offset // 64, run_text[info.cluster]))
             x += adv
+    if not inked:
+        return None
+    # Sized to the ink. Khmer and Burmese stacks reach further below the line than any fixed
+    # share of the em that suits other scripts.
+    left = min(gx for _, gx, _, _ in inked) - pad
+    top = min(gy for _, _, gy, _ in inked) - pad
+    width = max(gx + g.shape[1] for g, gx, _, _ in inked) + pad - left
+    height = max(gy + g.shape[0] for g, _, gy, _ in inked) + pad - top
+    canvas = np.zeros((height, width), np.float32)
+    marks = []
+    for glyph, gx, gy, ch in inked:
+        y0, x0 = gy - top, gx - left
+        y1, x1 = y0 + glyph.shape[0], x0 + glyph.shape[1]
+        marks.append((x0, x1, ch))
+        canvas[y0:y1, x0:x1] = np.maximum(canvas[y0:y1, x0:x1], glyph)
     rows = np.where(canvas.max(axis=1) > 0.05)[0]
     cols = np.where(canvas.max(axis=0) > 0.05)[0]
     if rows.size < 4 or cols.size < 4:
@@ -386,8 +422,8 @@ def contrast(img: np.ndarray, cov: np.ndarray) -> float:
     return worst
 
 
-def _to_strip(img: np.ndarray) -> np.ndarray:
-    out_w = max(16, round(img.shape[1] * STRIP_HEIGHT / img.shape[0]))
+def _to_strip(img: np.ndarray, stretch: float) -> np.ndarray:
+    out_w = max(16, round(img.shape[1] * STRIP_HEIGHT * stretch / img.shape[0]))
     return np.asarray(
         Image.fromarray((np.clip(img, 0, 1) * 255).astype(np.uint8)).resize((out_w, STRIP_HEIGHT), Image.BILINEAR),
         np.uint8,
@@ -533,7 +569,13 @@ def make_negative(rng: random.Random, spec: Spec) -> np.ndarray:
         top = rng.randint(0, max(0, h - band))
         sliver[top:top + band] = cov[off:off + band]
         img = compose(rng, sliver, h)
-    return _to_strip(degrade(img, rng, h))
+    return _to_strip(degrade(img, rng, h), spec.stretch)
+
+
+def _fits_in_steps(label: str, width: int) -> bool:
+    """Whether CTC has a step for every character, with a blank between two equal ones.
+    Stacked scripts can put more characters in a strip than it has steps."""
+    return len(label) + sum(a == b for a, b in zip(label, label[1:])) <= width // COLUMNS_PER_STEP
 
 
 def sample_safe(rng, spec, neg_frac, errs):
@@ -597,20 +639,22 @@ def sample(rng: random.Random, spec: Spec, neg_frac: float = 0.0) -> tuple[np.nd
             continue
         if img.shape[1] * STRIP_HEIGHT / img.shape[0] > 1200:
             continue
-        return _to_strip(img), label
+        out = _to_strip(img, spec.stretch)
+        if not _fits_in_steps(label, out.shape[1]):
+            continue
+        return out, label
     return None
 
 
-def join_to_budget(rng: random.Random, words: list[str], budget: int) -> str:
-    """Greedily join words within `budget` chars (bidi preserves char count)."""
-    out, length = [], 0
-    for w in words:
-        add = len(w) + (1 if out else 0)
-        if length + add > budget:
+def join_to_budget(pieces: list[str], budget: int) -> str:
+    """The pieces, each with the space after it if it has one, that fit in `budget` chars
+    (bidi preserves char count)."""
+    out = ""
+    for piece in pieces:
+        if len((out + piece).rstrip()) > budget:
             break
-        out.append(w)
-        length += add
-    return " ".join(out) if out else words[0][:budget]
+        out += piece
+    return (out or pieces[0][:budget]).rstrip()
 
 
 # ---------------------------------------------------------------- output

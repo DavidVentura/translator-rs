@@ -44,7 +44,12 @@ FOLD = {
     # ZWNJ and ZWJ steer conjunct shaping but draw nothing, so no model can predict them.
     # The exception is `joins_after`.
     "\u200c": "", "\u200d": "",
+    # Khmer and Lao text marks word ends with zero-width spaces.
+    "\u200b": "", "\u2060": "", "\ufeff": "",
 }
+
+# Words remembered for each character. Text without spaces has no end of distinct ones.
+MAX_WORDS_WITH = 5000
 
 
 # How often each style of type is drawn. Picking files or families evenly instead follows
@@ -119,6 +124,14 @@ class Script:
     symbols: str = ""
     sentence_end: str = ""  # beyond .!?
     strip: str = ""  # optional marks deleted from the corpus
+    # For scripts that put no space between words: a pattern for one syllable. Lines are cut
+    # between syllables, and a run of them stands in for a word.
+    syllable: str = ""
+    # Puts a corpus line's characters in the one order the model is taught. "" drops the line.
+    normalize: Callable[[str], str] | None = None
+    # How much wider than natural the recognizer gets its strips, see recgen.Spec.stretch. The
+    # app widens its strips too, by `StripStretch` in crates/translator-ocr/src/ppocr.rs.
+    stretch: float = 1.0
     # Characters after which a ZWJ picks a different letterform, so it is a class there.
     joins_after: str = ""
 
@@ -210,11 +223,24 @@ class Script:
     def clean(self, line: str) -> str | None:
         """A corpus line in the model's characters, or None if it has any other."""
         line = ud.normalize("NFC", line)
+        if self.normalize:
+            line = self.normalize(line)
         if self.joins_after:
             line = re.sub(f"(?<![{self.joins_after}]){ZWJ}|{ZWJ}(?=\\W|$)", "", line)
         line = line.translate(self._folding)
         line = re.sub(r"\s+", " ", line).strip().strip('"').strip()
-        return line if len(line.split()) >= 2 and set(line) <= self.charset else None
+        return line if len(self.pieces(line)) >= 2 and set(line) <= self.charset else None
+
+    def pieces(self, line: str) -> list[str]:
+        """The line cut everywhere it may be cut, each piece with the space after it."""
+        if not self.syllable:
+            return [word + " " for word in line.split()]
+        return self._piece.findall(line)
+
+    @cached_property
+    def _piece(self) -> re.Pattern:
+        closing = re.escape(self.sentence_end + ".,:;!?)]\"'%")
+        return re.compile(rf"(?:{self.syllable}|[!-~]+|\S)[{closing}]* ?")
 
     @cached_property
     def _folding(self) -> dict:
@@ -267,15 +293,28 @@ class Text:
 
     @cached_property
     def _words_with(self) -> dict[str, list[str]]:
+        sequences = {p for m in self.script.members for pair in m.lookalikes for p in pair if len(p) > 1}
         index: dict[str, set[str]] = {}
         for lines in self.lines.values():
             for line in lines:
-                for token in line.split():
-                    word = _bare(token)
-                    for ch in set(word):
-                        if ch not in COMMON:
-                            index.setdefault(ch, set()).add(word)
+                for word in self._words(line):
+                    for part in {*word, *(p for p in sequences if p in word)} - COMMON:
+                        known = index.setdefault(part, set())
+                        if len(known) < MAX_WORDS_WITH:
+                            known.add(word)
         return {ch: sorted(words) for ch, words in index.items()}
+
+    def _words(self, line: str) -> Iterable[str]:
+        if not self.script.syllable:
+            return map(_bare, line.split())
+        pieces = self.script.pieces(line)
+        return (self._run(pieces[i:i + 1 + i % 3]) for i in range(len(pieces)))
+
+    def _run(self, pieces: list[str]) -> str:
+        """The leading pieces that belong together, as one word."""
+        ends = (" ", *self.script.sentence_end)
+        last = next((i for i, piece in enumerate(pieces) if piece.endswith(ends)), len(pieces) - 1)
+        return _bare("".join(pieces[:last + 1]))
 
     # ---- pieces
 
@@ -283,7 +322,12 @@ class Text:
         """A corpus word at its natural frequency."""
         lines = self.lines[member or rng.choice(sorted(self.lines))]
         for _ in range(50):
-            word = _bare(rng.choice(rng.choice(lines).split()))
+            pieces = self.script.pieces(rng.choice(lines))
+            if self.script.syllable:
+                at = rng.randrange(len(pieces))
+                word = self._run(pieces[at:at + rng.randint(1, 4)])
+            else:
+                word = _bare(rng.choice(pieces))
             if word and not set(word) & COMMON:
                 return word
         raise ValueError(f"{self.script.name}: found no words in the corpus")
@@ -342,8 +386,8 @@ class Text:
         r = rng.random()
         if r < self.script.latin_frac:
             pieces = (self.latin_word, self.number, self.address, self.code)
-            words = [rng.choices(pieces, (70, 18, 6, 6))[0](rng) for _ in range(5)]
-            return recgen.join_to_budget(rng, words, budget)
+            words = [rng.choices(pieces, (70, 18, 6, 6))[0](rng) + " " for _ in range(5)]
+            return recgen.join_to_budget(words, budget)
         member = rng.choice(sorted(self.lines))
         if rng.random() < self.script.lookalike_frac:
             return self.lookalike(rng, member)
@@ -351,10 +395,12 @@ class Text:
             words = [self.word(rng, member) for _ in range(4)]
             extra = self.latin_word(rng) if rng.random() < 0.4 else self.number(rng, member)
             words.insert(rng.randint(0, 2), extra)
-            return recgen.join_to_budget(rng, words, budget)
+            if self.script.syllable:
+                return recgen.join_to_budget([w + rng.choice(("", " ")) for w in words], budget)
+            return recgen.join_to_budget([w + " " for w in words], budget)
         # From a random word, the way a detector box crops running text.
-        words = rng.choice(self.lines[member]).split()
-        return recgen.join_to_budget(rng, words[rng.randrange(len(words)):], budget)
+        pieces = self.script.pieces(rng.choice(self.lines[member]))
+        return recgen.join_to_budget(pieces[rng.randrange(len(pieces)):], budget)
 
     def lookalike(self, rng: random.Random, member: str) -> str:
         """A line around one side of a lookalike pair, both sides equally often. Only real
@@ -383,7 +429,7 @@ class Text:
                 self._words_holding(part)
 
     def _words_holding(self, part: str) -> list[str]:
-        words = [w for w in self._words_with.get(part[0], ()) if part in w and set(w) <= self.vocab]
+        words = [w for w in self._words_with.get(part, ()) if set(w) <= self.vocab]
         if not words:
             raise ValueError(f"{self.script.name}: no word in the corpus has the lookalike {part!r}")
         return words
@@ -418,9 +464,9 @@ class Text:
             for line in lines:
                 if source not in line:
                     continue
-                words = line.split()
-                at = next(i for i, w in enumerate(words) if source in w)
-                text = recgen.join_to_budget(rng, words[max(0, at - rng.randint(0, 1)):], recgen.MAX_LABEL_LEN)
+                pieces = self.script.pieces(line)
+                at = next(i for i, piece in enumerate(pieces) if source in piece)
+                text = recgen.join_to_budget(pieces[max(0, at - rng.randint(0, 1)):], recgen.MAX_LABEL_LEN)
                 if source != glyph:
                     text = self.script.upper(text)
                 if glyph in text and set(text) <= self.vocab:
@@ -550,6 +596,20 @@ def _case_remap(script: Script, fonts: tuple[str, ...]) -> dict:
     return out
 
 
+def _font_skips(script: Script) -> dict[str, tuple[str, ...]]:
+    """{file: pieces of text it draws wrongly}, from `<font file name>\\t<pieces>` lines in
+    fonts/<script>/SKIP.tsv."""
+    path = os.path.join(HERE, "fonts", script.name, "SKIP.tsv")
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as f:
+        skips = {name: tuple(pieces.split()) for name, pieces in (line.rstrip("\n").split("\t") for line in f)}
+    files = {os.path.basename(p): p for p in script.fonts}
+    if unknown := sorted(set(skips) - set(files)):
+        raise SystemExit(f"{script.name}: SKIP.tsv names fonts that are not in use: {unknown}")
+    return {files[name]: pieces for name, pieces in skips.items()}
+
+
 def make_spec(script: Script, corpus: list[str], vocab: frozenset) -> recgen.Spec:
     text = Text(script, corpus, vocab)
 
@@ -565,6 +625,7 @@ def make_spec(script: Script, corpus: list[str], vocab: frozenset) -> recgen.Spe
     return recgen.Spec(
         name=script.name, fonts=script.fonts, charset="".join(sorted(script.charset)),
         reorder=script.reorder, gen_text=gen_text,
-        font_remap=remap, font_weights=script.font_weights, tracked_frac=script.tracked_frac,
+        font_remap=remap, font_skips=_font_skips(script), font_weights=script.font_weights, tracked_frac=script.tracked_frac,
+        stretch=script.stretch,
         visual_rtl=script.rtl,
     )
