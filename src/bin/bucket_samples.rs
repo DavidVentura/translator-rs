@@ -11,7 +11,8 @@ use piper_rs::{
 };
 use serde::Deserialize;
 use translator::tts::{
-    BoundaryPauses, PhonemeChunk, SpeechChunk, SpeechChunkBoundary, TtsEngine, plan_speech_chunks,
+    BoundaryPauses, Opening, PhonemeChunk, SpeechChunk, SpeechChunkBoundary, TtsEngine,
+    plan_speech_chunks,
 };
 
 const DEFAULT_INDEX_PATH: &str = "~/AndroidStudioProjects/bucket/index_v7.json";
@@ -501,7 +502,7 @@ fn plan_for_text<P>(
 where
     P: FnMut(&str) -> Result<String, String>,
 {
-    plan_speech_chunks(text, pauses, |chunk_text| {
+    plan_speech_chunks(text, pauses, Opening::Full, |chunk_text| {
         let phonemes = phonemize_fn(chunk_text)?;
         Ok(vec![PhonemeChunk {
             content: phonemes,

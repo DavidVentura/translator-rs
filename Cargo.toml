@@ -121,7 +121,8 @@ translator-pdf = { path = "crates/translator-pdf", optional = true }
 translator-tracker = { path = "crates/translator-tracker", optional = true }
 translator-raster = { path = "crates/translator-raster", optional = true }
 translator-ocr = { path = "crates/translator-ocr", optional = true }
-mnn-convert = { path = "../mnn-convert", optional = true }
+#mnn-convert = { path = "../mnn-convert", optional = true }
+mnn-convert = { git = "https://github.com/DavidVentura/mnn-rs", optional = true }
 translator-live = { path = "crates/translator-live", optional = true }
 translator-gpu = { path = "crates/translator-gpu", optional = true }
 regex = "1"

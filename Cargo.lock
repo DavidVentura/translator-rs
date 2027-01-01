@@ -139,6 +139,7 @@ dependencies = [
 [[package]]
 name = "arm-simd"
 version = "0.1.0"
+source = "git+https://github.com/DavidVentura/arm-simd#e7eb9edfe3f5c70ff96c2b3ba795d3a4424c91df"
 dependencies = [
  "fearless_simd",
  "libc",
@@ -1825,10 +1826,21 @@ dependencies = [
 [[package]]
 name = "mnn-convert"
 version = "0.1.0"
+source = "git+https://github.com/DavidVentura/mnn-rs#4845d2b28bbfbf805c7da0bf1350ac8233057777"
 
 [[package]]
 name = "mnn-rs"
 version = "0.1.0"
+dependencies = [
+ "arm-simd",
+ "fearless_simd",
+ "libc",
+]
+
+[[package]]
+name = "mnn-rs"
+version = "0.1.0"
+source = "git+https://github.com/DavidVentura/mnn-rs#4845d2b28bbfbf805c7da0bf1350ac8233057777"
 dependencies = [
  "arm-simd",
  "fearless_simd",
@@ -2287,7 +2299,7 @@ dependencies = [
  "fst",
  "half",
  "log",
- "mnn-rs",
+ "mnn-rs 0.1.0 (git+https://github.com/DavidVentura/mnn-rs)",
  "mucab",
  "ndarray",
  "ndarray-npy",
@@ -3342,7 +3354,7 @@ name = "translator-align"
 version = "0.1.0"
 dependencies = [
  "log",
- "mnn-rs",
+ "mnn-rs 0.1.0",
  "translator-core",
  "uniffi",
 ]
@@ -3432,7 +3444,7 @@ dependencies = [
  "image",
  "imageproc",
  "log",
- "mnn-rs",
+ "mnn-rs 0.1.0",
  "rayon",
  "translator-core",
  "translator-raster",

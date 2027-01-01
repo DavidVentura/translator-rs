@@ -186,7 +186,27 @@ impl BoundaryPauses {
     }
 }
 
+/// How much of a text the first chunk takes. Nothing plays until it is done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opening {
+    /// As much as any other chunk.
+    Full,
+    /// Only up to the first pause within the sentence.
+    FirstClause,
+}
+
+impl Opening {
+    pub fn for_engine(engine: TtsEngine) -> Self {
+        match engine {
+            TtsEngine::KokoroMnn => Self::FirstClause,
+            _ => Self::Full,
+        }
+    }
+}
+
 const MIN_PAUSE_SPLIT_CHARS: usize = 12;
+/// A shorter opening would finish playing before the next chunk is ready.
+const MIN_OPENING_CHARS: usize = 16;
 const MAX_DIRECT_PHONEME_CHARS: usize = 100;
 const SENTENCE_BOUNDARY_CHARS: [char; 6] = ['.', '?', '!', '。', '？', '！'];
 const CLAUSE_PAUSE_CHARS: [char; 8] = [',', ';', ':', '、', '，', '；', '：', '،'];
@@ -194,12 +214,17 @@ const CLAUSE_PAUSE_CHARS: [char; 8] = [',', ';', ':', '、', '，', '；', '：'
 pub fn plan_speech_chunks<F>(
     text: &str,
     pauses: BoundaryPauses,
+    opening: Opening,
     mut phonemize_text: F,
 ) -> Result<Vec<SpeechChunk>, String>
 where
     F: FnMut(&str) -> Result<Vec<PhonemeChunk>, String>,
 {
-    let mut chunks = plan_speech_chunks_internal(text, pauses, &mut phonemize_text)?;
+    let chunks = plan_speech_chunks_internal(text, pauses, &mut phonemize_text)?;
+    let mut chunks = match opening {
+        Opening::Full => chunks,
+        Opening::FirstClause => split_opening(chunks, pauses),
+    };
     if let Some(last_chunk) = chunks.last_mut() {
         last_chunk.pause_after_ms = None;
     }
@@ -393,6 +418,39 @@ fn split_paragraph_into_sentenceish_segments(paragraph: &str) -> Vec<String> {
     segments
 }
 
+fn split_opening(mut chunks: Vec<SpeechChunk>, pauses: BoundaryPauses) -> Vec<SpeechChunk> {
+    let Some(first) = chunks.first_mut().filter(|chunk| !chunk.is_phonemes) else {
+        return chunks;
+    };
+    let Some((opening, rest)) = split_at_first_pause(&first.content) else {
+        return chunks;
+    };
+    first.content = rest;
+    let opening = SpeechChunk {
+        content: opening,
+        is_phonemes: false,
+        pause_after_ms: Some(pauses.clause_ms),
+    };
+    chunks.insert(0, opening);
+    chunks
+}
+
+fn split_at_first_pause(text: &str) -> Option<(String, String)> {
+    let pauses = text
+        .char_indices()
+        .filter(|(_, ch)| CLAUSE_PAUSE_CHARS.contains(ch));
+    pauses
+        .map(|(at, ch)| (ch, text.split_at(at + ch.len_utf8())))
+        // `10:30` and `1,000` have no pause.
+        .filter(|(ch, (_, rest))| !ch.is_ascii() || rest.starts_with(char::is_whitespace))
+        .map(|(_, (opening, rest))| (opening.trim(), rest.trim()))
+        .find(|(opening, rest)| {
+            opening.chars().count() >= MIN_OPENING_CHARS
+                && rest.chars().count() >= MIN_PAUSE_SPLIT_CHARS
+        })
+        .map(|(opening, rest)| (opening.to_owned(), rest.to_owned()))
+}
+
 fn split_at_best_pause(text: &str) -> Option<(String, String)> {
     let chars = text.chars().collect::<Vec<_>>();
     let min_side_chars = MIN_PAUSE_SPLIT_CHARS.max(chars.len() / 4);
@@ -447,7 +505,7 @@ mod tests {
 
     #[test]
     fn splits_sentences_and_clears_final_pause() {
-        let chunks = plan_speech_chunks("Hello. World!", PAUSES, |_| {
+        let chunks = plan_speech_chunks("Hello. World!", PAUSES, Opening::Full, |_| {
             Ok(vec![PhonemeChunk {
                 content: "abc".to_owned(),
                 boundary_after: SpeechChunkBoundary::Paragraph,
@@ -464,7 +522,7 @@ mod tests {
 
     #[test]
     fn paragraphs_use_paragraph_pause() {
-        let chunks = plan_speech_chunks("Hello.\n\nWorld!", PAUSES, |_| {
+        let chunks = plan_speech_chunks("Hello.\n\nWorld!", PAUSES, Opening::Full, |_| {
             Ok(vec![PhonemeChunk {
                 content: "abc".to_owned(),
                 boundary_after: SpeechChunkBoundary::Paragraph,
@@ -479,7 +537,7 @@ mod tests {
 
     #[test]
     fn forwards_multi_chunk_phonemizer_boundaries() {
-        let chunks = plan_speech_chunks("Hello world", PAUSES, |_| {
+        let chunks = plan_speech_chunks("Hello world", PAUSES, Opening::Full, |_| {
             Ok(vec![
                 PhonemeChunk {
                     content: "a".to_owned(),
@@ -502,7 +560,7 @@ mod tests {
     #[test]
     fn long_phoneme_chunk_splits_at_clause_pause() {
         let text = "This is a long clause, and this is the rest of the sentence for splitting";
-        let chunks = plan_speech_chunks(text, PAUSES, |_| {
+        let chunks = plan_speech_chunks(text, PAUSES, Opening::Full, |_| {
             Ok(vec![PhonemeChunk {
                 content: "x".repeat(MAX_DIRECT_PHONEME_CHARS + 1),
                 boundary_after: SpeechChunkBoundary::Paragraph,
@@ -514,5 +572,61 @@ mod tests {
         assert!(!chunks[0].is_phonemes);
         assert_eq!(chunks[0].pause_after_ms, Some(PAUSES.clause_ms));
         assert_eq!(chunks[1].pause_after_ms, None);
+    }
+
+    fn opening_of(text: &str) -> Vec<(String, Option<i32>)> {
+        plan_speech_chunks(text, PAUSES, Opening::FirstClause, |_| {
+            Ok(vec![PhonemeChunk {
+                content: "abc".to_owned(),
+                boundary_after: SpeechChunkBoundary::Paragraph,
+            }])
+        })
+        .unwrap()
+        .into_iter()
+        .map(|chunk| (chunk.content, chunk.pause_after_ms))
+        .collect()
+    }
+
+    fn expected(chunks: &[(&str, Option<i32>)]) -> Vec<(String, Option<i32>)> {
+        chunks
+            .iter()
+            .map(|&(content, pause)| (content.to_owned(), pause))
+            .collect()
+    }
+
+    #[test]
+    fn only_the_opening_stops_at_its_first_clause() {
+        assert_eq!(
+            opening_of(
+                "It is on your phone: a new build, in place. Pick any voice you like, then play it."
+            ),
+            expected(&[
+                ("It is on your phone:", Some(PAUSES.clause_ms)),
+                ("a new build, in place.", Some(PAUSES.sentence_ms)),
+                ("Pick any voice you like, then play it.", None),
+            ])
+        );
+    }
+
+    #[test]
+    fn an_opening_needs_a_pause_with_enough_on_both_sides() {
+        for whole in [
+            "Well, this clause is too short to open with.",
+            "This is the whole sentence, really.",
+            "The train leaves at 10:30 from the main station.",
+            "There is nothing to pause at in this sentence.",
+        ] {
+            assert_eq!(opening_of(whole), expected(&[(whole, None)]));
+        }
+        assert_eq!(
+            opening_of("Well, the train that leaves at 10:30, they say, is never late."),
+            expected(&[
+                (
+                    "Well, the train that leaves at 10:30,",
+                    Some(PAUSES.clause_ms)
+                ),
+                ("they say, is never late.", None),
+            ])
+        );
     }
 }

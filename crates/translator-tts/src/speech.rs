@@ -6,14 +6,14 @@ use std::time::Instant;
 use crate::urls_and_hashtags::strip_urls_and_hashtags;
 use piper_rs::{
     BoundaryAfter, CoquiVitsModel, Cores, CotoviaVitsModel, Espeak, GlowTtsHifiganModel,
-    InferenceConfig, KokoroLanguage, KokoroMnnModel, Memory, MmsModel, Precision,
-    PhonemeChunk as PiperPhonemeChunk, PiperModel, SherpaVitsModel, SileroModel,
+    InferenceConfig, KokoroLanguage, KokoroMnnModel, Memory, MmsModel,
+    PhonemeChunk as PiperPhonemeChunk, PiperModel, Precision, SherpaVitsModel, SileroModel,
 };
 use translator_core::api::{LanguageCode, TranslatorError, VoiceName};
 use translator_core::catalog::{CatalogSnapshot, ResolvedTtsVoiceFiles};
 use translator_core::script::Script;
 use translator_core::tts::{
-    BoundaryPauses, PcmAudio, PhonemeChunk, SpeechChunk, SpeechChunkBoundary, TtsEngine,
+    BoundaryPauses, Opening, PcmAudio, PhonemeChunk, SpeechChunk, SpeechChunkBoundary, TtsEngine,
     TtsVoiceOption, UrlsAndHashtags, plan_speech_chunks, voice_display_name,
 };
 
@@ -951,6 +951,7 @@ fn plan_speech_chunks_for_text(
     plan_speech_chunks(
         &text,
         BoundaryPauses::for_engine(paths.engine),
+        Opening::for_engine(paths.engine),
         |chunk_text| {
             phonemize_chunks(cache, paths, chunk_text)
                 .map(|chunks| chunks.into_iter().map(to_phoneme_chunk).collect::<Vec<_>>())
