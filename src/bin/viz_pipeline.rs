@@ -995,7 +995,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     let mut canvas = rgba.clone();
                     let scale = PxScale::from(20.0);
                     let mut csv = String::from(
-                        "cx,cy,width,tight_h,x_height,centerline,tilt_deg,stroke,weight,model_bold_p,bold,text\n",
+                        "cx,cy,width,tight_h,x_height,centerline,tilt_deg,stroke,weight,text\n",
                     );
                     let metrics: Vec<Option<translator::text_metrics::LineMetrics>> = boxes
                         .iter()
@@ -1008,11 +1008,6 @@ fn run(cli: Cli) -> Result<(), String> {
                                 b.oriented_box.height,
                             )
                         })
-                        .collect();
-                    // Per-box pooled bold prob from the ink model's bold channel (when present).
-                    let model_bold_p: Vec<Option<f32>> = strips
-                        .iter()
-                        .map(|s| s.as_ref().and_then(|s| s.pooled_bold()))
                         .collect();
                     // Thin lines so adjacent lines' boxes stay distinguishable.
                     let thin = 1;
@@ -1032,10 +1027,6 @@ fn run(cli: Cli) -> Result<(), String> {
                             thin,
                         );
                         let Some(m) = metrics[i] else { continue };
-                        // Model bold (pooled ch1 ≥ 0.65) where the bold channel exists; else
-                        // the geometric fallback — matching the runtime decision.
-                        let mp = model_bold_p[i];
-                        let is_bold = mp.map(|p| p >= 0.65).unwrap_or(false);
                         // Matte band in cyan: box re-fit to actual ink on both axes, at the
                         // detection reading angle — the same angle the still pipeline renders.
                         let angle = b.tight_box.angle_radians;
@@ -1057,16 +1048,10 @@ fn run(cli: Cli) -> Result<(), String> {
                             (ly as i32 - 22).max(0),
                             scale,
                             &font,
-                            &format!(
-                                "xh{:.0} w{:.2}{}{}",
-                                m.x_height,
-                                m.weight_ratio(),
-                                mp.map(|p| format!(" m{p:.2}")).unwrap_or_default(),
-                                if is_bold { " BOLD" } else { "" },
-                            ),
+                            &format!("xh{:.0} w{:.2}", m.x_height, m.weight_ratio(),),
                         );
                         csv.push_str(&format!(
-                            "{:.0},{:.0},{:.0},{:.1},{:.1},{:.1},{:.2},{:.2},{:.2},{},{},{}\n",
+                            "{:.0},{:.0},{:.0},{:.1},{:.1},{:.1},{:.2},{:.2},{:.2},{}\n",
                             b.tight_box.cx,
                             b.tight_box.cy,
                             b.tight_box.width,
@@ -1076,8 +1061,6 @@ fn run(cli: Cli) -> Result<(), String> {
                             m.baseline_angle_delta.to_degrees(),
                             m.stroke_width,
                             m.weight_ratio(),
-                            mp.map(|p| format!("{p:.3}")).unwrap_or_default(),
-                            is_bold,
                             line.text.replace(',', " "),
                         ));
                     }
@@ -1205,8 +1188,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     // Full-page overlays, each from the real prod constants/functions:
                     //   raw   = the model's matte (every texel ≥ INK_CUT), no scatter loss
                     //   core  = the FG_INK_FRACTION luma-extreme the *fallback* colour picker
-                    //           samples (colour-head models don't use it for colour; it still
-                    //           feeds bold pooling)
+                    //           samples (colour-head models don't use it)
                     //   erase = union_ink_mask (prod) + the per-box fill dilation the erase applies
                     //   color = the matte repainted in each box's *resolved* overlay colour on a
                     //           neutral canvas — shows whether the picked ink colour is right,
@@ -1375,8 +1357,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     println!("  wrote ink-raw.png / ink-core.png / ink-erase.png / ink-color.png");
                     // Label each box's fg with its recognised text (so STRONGER etc. are findable);
                     // match recognised lines to boxes by rect-centre proximity.
-                    let rec_lines = recognize(engine, &image, &boxes, cli.script, true)
-                        .unwrap_or_default();
+                    let rec_lines =
+                        recognize(engine, &image, &boxes, cli.script, true).unwrap_or_default();
                     let text_for = |bi: usize| -> String {
                         if bi >= boxes.len() {
                             return String::new();
@@ -1613,16 +1595,15 @@ fn run_rewrite_stage(
         })
         .collect();
 
-    // Per-box ink strips drive both the erase (union mask) and per-word bold, exactly as the
-    // still overlay path does — bold matters because bold runs render wider, and that's where the
-    // per-word box geometry is most easily wrong.
+    // Per-box ink strips drive both the erase (union mask) and the emphasis colours, exactly as
+    // the still overlay path does.
     let strips = engine
         .has_ink()
         .then(|| engine.ink_strips(image, boxes, None, translator::ppocr::InkChannelOrder::Rgb));
 
     // One PerLine block per recognized line; the recognized text is fed back as the "translated"
-    // text so we exercise the render path without translating. Per-word bold comes from the ink
-    // bold channel + CTC firings, with a whole-line fallback (mirrors the still pipeline).
+    // text so we exercise the render path without translating. Emphasis colours come from
+    // the ink strips + CTC firings (mirrors the still pipeline).
     let mut blocks: Vec<TextBlock> = Vec::new();
     let mut translated: Vec<String> = Vec::new();
     let mut style_ranges: Vec<Vec<translator::ocr::StyleRange>> = Vec::new();
@@ -1640,48 +1621,7 @@ fn run_rewrite_stage(
             .iter()
             .map(|f| (char::from_u32(f.ch).unwrap_or('\u{fffd}'), f.at))
             .collect();
-        // 0.65 mirrors text_metrics::MODEL_BOLD_THRESHOLD (pub(crate), so not nameable here).
-        let word_ranges = match strip.and_then(|s| s.bold_profile()) {
-            Some(profile) => translator::text_metrics::word_bold_ranges(
-                &line.text, &firings, is_cjk, &profile, 0.65,
-            ),
-            None => Vec::new(),
-        };
-        let mut style: Vec<translator::ocr::StyleRange> = if !word_ranges.is_empty() {
-            word_ranges
-                .into_iter()
-                .map(|(start, end)| translator::ocr::StyleRange {
-                    start,
-                    end,
-                    kind: translator::ocr::StyleKind::Bold,
-                })
-                .collect()
-        } else if strip
-            .and_then(|s| s.pooled_bold())
-            .map(|p| p >= 0.65)
-            .unwrap_or(false)
-        {
-            vec![translator::ocr::StyleRange {
-                start: 0,
-                end: line.text.len() as u32,
-                kind: translator::ocr::StyleKind::Bold,
-            }]
-        } else {
-            Vec::new()
-        };
-        if let Some(profile) = strip.and_then(|s| s.rule_profile()) {
-            style.extend(
-                translator::text_metrics::word_decoration_ranges(
-                    &line.text, &firings, is_cjk, &profile,
-                )
-                .into_iter()
-                .map(|(start, end, dec)| translator::ocr::StyleRange {
-                    start,
-                    end,
-                    kind: translator::ocr::StyleKind::Decoration(dec),
-                }),
-            );
-        }
+        let mut style: Vec<translator::ocr::StyleRange> = Vec::new();
         if let Some(s) = strip {
             let spans = match s.fg.as_ref() {
                 Some(fg) => translator::text_metrics::word_emphasis_colors_model(
@@ -1703,11 +1643,7 @@ fn run_rewrite_stage(
             style.extend(
                 spans
                     .into_iter()
-                    .map(|(start, end, argb)| translator::ocr::StyleRange {
-                        start,
-                        end,
-                        kind: translator::ocr::StyleKind::Color(argb),
-                    }),
+                    .map(|(start, end, argb)| translator::ocr::StyleRange { start, end, argb }),
             );
         }
         blocks.push(TextBlock {

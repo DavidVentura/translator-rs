@@ -295,7 +295,6 @@ pub struct PpocrInkModel {
 /// Where each output of an ink model sits. The matte is always plane 0.
 #[derive(Debug, Clone, Copy)]
 struct InkPlanes {
-    bold: Option<usize>,
     rule: Option<usize>,
     /// First of six: ink RGB, then background RGB.
     color: Option<usize>,
@@ -304,18 +303,13 @@ struct InkPlanes {
 
 impl InkPlanes {
     fn of(kind: InkKind) -> Self {
-        let (bold, rule, color, count) = match kind {
-            InkKind::Matte => (None, None, None, 1),
-            InkKind::Bold => (Some(1), None, None, 2),
-            InkKind::BoldRule => (Some(1), Some(2), None, 3),
-            InkKind::BoldRuleColor => (Some(1), Some(2), Some(3), 9),
+        let (rule, color, count) = match kind {
+            InkKind::Matte => (None, None, 1),
+            InkKind::Bold => (None, None, 2),
+            InkKind::BoldRule => (Some(2), None, 3),
+            InkKind::BoldRuleColor => (Some(2), Some(3), 9),
         };
-        Self {
-            bold,
-            rule,
-            color,
-            count,
-        }
+        Self { rule, color, count }
     }
 }
 
@@ -339,14 +333,10 @@ impl PpocrInkModel {
 /// One box's ink-model output, 0..255 at the 48px strip height. Which channels there are follows
 /// from the model's `InkKind`, so older models load and run unchanged:
 /// - `matte` (ch0) always present;
-/// - `bold` (ch1) present for a 2-channel bold model, `None` for the legacy matte-only model;
-/// - `rule` (ch2) present for a 3-channel model: per-pixel under/strike/over-line coverage
-///   (the type is named downstream from its vertical position vs the matte's baseline/x-height).
-///   `None` for matte-only and bold models — so a user still on the shipped 2-channel bold model
-///   simply gets no rule, and rule-aware code degrades to "no underline" with no version flag.
+/// - `rule` (ch2) present for a 3-channel model: per-pixel under/strike/over-line coverage, which
+///   is erased along with the glyphs. `None` for matte-only and 2-channel models.
 pub struct InkStrip {
     pub matte: GrayImage,
-    pub bold: Option<GrayImage>,
     pub rule: Option<GrayImage>,
     /// Predicted per-pixel ink colour F (colour-head models: the trailing 6 channels are
     /// F rgb + B rgb, trained FBA-style with a compositing loss). `None` for older models.
@@ -359,7 +349,7 @@ pub struct InkStrip {
     /// while colour pooling wants precision: a spill pixel whose observed colour sits midway
     /// to background projects low here and stops dragging the pooled ink colour.
     pub color_alpha: Option<GrayImage>,
-    /// Source-image `(x, y)` each matte/bold column-row sampled, row-major over
+    /// Source-image `(x, y)` each matte column-row sampled, row-major over
     /// the strip's own `matte.width() × matte.height()`. Lets the matting scatter
     /// the strip back into image space (the strip is a curl-straightened contour
     /// dewarp, so there is no single affine inverse). `None` for the oriented-box
@@ -370,7 +360,7 @@ pub struct InkStrip {
 impl InkStrip {
     /// Mask of pixels to erase = matte ∪ rule (pixel max). Under/strike/over-line rules are thin
     /// structures the matte under-covers, so the dedicated rule channel (ch2) is what makes them
-    /// erase. Just the matte when there's no rule channel (legacy/bold models).
+    /// erase. Just the matte when there's no rule channel (1-/2-channel models).
     pub fn erase_mask(&self) -> GrayImage {
         let Some(rule) = self.rule.as_ref() else {
             return self.matte.clone();
@@ -381,62 +371,6 @@ impl InkStrip {
         }
         GrayImage::from_raw(self.matte.width(), self.matte.height(), buf)
             .unwrap_or_else(|| self.matte.clone())
-    }
-
-    /// Mean bold probability (0..1) over the strip's ink pixels — the per-line weight
-    /// estimate the caller thresholds (≈0.65). `None` when there is no bold channel
-    /// (legacy matte-only model) or too little ink to be reliable.
-    pub fn pooled_bold(&self) -> Option<f32> {
-        let bold = self.bold.as_ref()?;
-        let core = translator_raster::text_metrics::stroke_core_cut(
-            self.matte.iter().copied().max().unwrap_or(0),
-        );
-        // Exclude rule (under/strike/over) pixels: they're non-glyph ink, so their stroke-width
-        // reading is meaningless and would drag the per-line bold estimate.
-        let rule = self.rule.as_ref().map(|r| r.as_raw());
-        // Enough-ink gate on the matte core either way — it asks "did the model find text",
-        // separate from which pixels are trustworthy for pooling.
-        let n_core = self.matte.iter().filter(|&&m| m >= core).count() as u64;
-        if n_core < translator_raster::text_metrics::INK_BOLD_MIN_PX {
-            return None;
-        }
-        // Colour-head models: weight by the re-solved alpha squared — the principled form of
-        // the core cut. Spill projects near 0, the anti-aliased rim at its fractional
-        // coverage, solid ink high, so rim/spill dilution falls out without a threshold.
-        if let Some(ca) = self.color_alpha.as_ref() {
-            let (mut sum, mut wsum) = (0f64, 0f64);
-            for (i, (a, b)) in ca.iter().zip(bold.iter()).enumerate() {
-                if rule.is_some_and(|r| r[i] > 127) {
-                    continue;
-                }
-                let w = (*a as f64 / 255.0) * (*a as f64 / 255.0);
-                sum += w * *b as f64;
-                wsum += w;
-            }
-            return (wsum > 0.0).then(|| (sum / wsum / 255.0) as f32);
-        }
-        let (mut sum, mut n) = (0u64, 0u64);
-        for (i, (m, b)) in self.matte.iter().zip(bold.iter()).enumerate() {
-            if *m >= core && rule.map_or(true, |r| r[i] <= 127) {
-                sum += *b as u64;
-                n += 1;
-            }
-        }
-        (n > 0).then(|| sum as f32 / n as f32 / 255.0)
-    }
-
-    /// Reduce the strip's bold + matte channels to a per-reading-axis-column
-    /// [`translator_raster::text_metrics::BoldProfile`]. `None` when there is no bold channel (legacy
-    /// matte-only model).
-    pub fn bold_profile(&self) -> Option<translator_raster::text_metrics::BoldProfile> {
-        translator_raster::text_metrics::BoldProfile::from_strip(self.bold.as_ref()?, &self.matte)
-    }
-
-    /// Reduce the strip's rule + matte channels to a per-reading-axis-column
-    /// [`translator_raster::text_metrics::RuleProfile`] for per-word decoration recovery. `None`
-    /// when there is no rule channel (legacy matte-only / bold-only models).
-    pub fn rule_profile(&self) -> Option<translator_raster::text_metrics::RuleProfile> {
-        translator_raster::text_metrics::RuleProfile::from_strip(self.rule.as_ref()?, &self.matte)
     }
 
     /// The α field colour estimation should weight by: the fully re-solved alpha when the
@@ -675,8 +609,7 @@ impl PpocrEngine {
             .collect()
     }
 
-    /// Like [`ink_masks`] but also returns the per-pixel bold map (ch1) when a 2-channel
-    /// bold model is loaded. The matte (ch0) is identical to `ink_masks`.
+    /// Like [`ink_masks`] but also returns the model's other channels. The matte (ch0) is identical to `ink_masks`.
     pub fn ink_strips(
         &self,
         image: &DynamicImage,
@@ -705,10 +638,10 @@ impl PpocrEngine {
         // Dewarp each box's text band straight to a 48px strip (width a multiple of the
         // pooling factor), in parallel — the per-pixel warp dominates and the strips
         // are independent. Prefer the recognizer's curl-straightened contour dewarp with the
-        // *same* params (contour, quadrant, thickness_pad), so the bold channel's columns
+        // *same* params (contour, quadrant, thickness_pad), so the ink strip's columns
         // line up with the rec CTC firing fractions; keep the per-pixel source map so the
         // matting can scatter the matte back to image space. A box with no usable contour
-        // falls back to the oriented-box affine (no map; no per-word bold there).
+        // falls back to the oriented-box affine (no map).
         boxes
             .par_iter()
             .map(|b| {
@@ -815,7 +748,6 @@ impl PpocrEngine {
                         let (box_idx, tw) = (prepared[j].0, prepared[j].1.width());
                         let sbase = slot * planes.count * plane;
                         let mut matte = vec![0u8; (h * tw) as usize];
-                        let mut bold = planes.bold.map(|c| (c, vec![0u8; (h * tw) as usize]));
                         let mut rule = planes.rule.map(|c| (c, vec![0u8; (h * tw) as usize]));
                         let mut color = planes.color.map(|c| {
                             let rgb = vec![0u8; (h * tw * 3) as usize];
@@ -826,7 +758,7 @@ impl PpocrEngine {
                                 let i = (y * bw + x) as usize;
                                 let o_i = (y * tw + x) as usize;
                                 matte[o_i] = sigmoid_u8(o[sbase + i]);
-                                for (ch, values) in bold.iter_mut().chain(rule.iter_mut()) {
+                                if let Some((ch, values)) = rule.as_mut() {
                                     values[o_i] = sigmoid_u8(o[sbase + *ch * plane + i]);
                                 }
                                 if let Some((ch, f, b)) = color.as_mut() {
@@ -880,7 +812,6 @@ impl PpocrEngine {
                             color_alpha = Some(ca);
                         }
                         let matte = GrayImage::from_raw(tw, h, matte)?;
-                        let bold = bold.and_then(|(_, b)| GrayImage::from_raw(tw, h, b));
                         let rule = rule.and_then(|(_, r)| GrayImage::from_raw(tw, h, r));
                         let (fg, bg) = color.map(|(_, f, b)| (f, b)).unzip();
                         let fg = fg.and_then(|f| RgbImage::from_raw(tw, h, f));
@@ -891,7 +822,6 @@ impl PpocrEngine {
                             box_idx,
                             InkStrip {
                                 matte,
-                                bold,
                                 rule,
                                 fg,
                                 bg,
@@ -1453,7 +1383,7 @@ impl PpocrEngine {
                 status,
                 log_text_preview(&raw_text),
             );
-            // Per-word bold needs CTC firing positions aligned to the final text. Only safe
+            // Emphasis colours need CTC firing positions aligned to the final text. Only safe
             // for a single contributing chunk (multi-chunk fractions are chunk-local) on a
             // non-RTL line (RTL reverses visual→logical, breaking the firing order). Edge
             // whitespace trimmed from `text` is fine: it never forms a word unit.

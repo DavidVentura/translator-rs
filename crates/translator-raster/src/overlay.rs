@@ -205,7 +205,7 @@ pub fn prepare_overlay_image(
             .map(|(index, (block, translated_text))| {
                 let block_bounds = block.bounds();
                 let layout_hints = overlay_layout_hints(block, reading_order);
-                // Per-word bold carried through translation (byte ranges into the translated text).
+                // Emphasis colours carried through translation (byte ranges into the translated text).
                 let style_ranges = block_style_ranges.get(index).cloned().unwrap_or_default();
                 match reading_order {
                     ReadingOrder::LeftToRight => {
@@ -439,7 +439,7 @@ mod tests {
             vec![translator_core::ocr::StyleRange {
                 start: 0,
                 end: 1,
-                kind: translator_core::ocr::StyleKind::Bold,
+                argb: 0xFFCC2020,
             }],
             Vec::new(),
         ];
@@ -456,12 +456,18 @@ mod tests {
         )
         .expect("overlay should prepare");
         assert!(
-            prepared.blocks[0].style_spans.iter().any(|s| s.bold),
-            "bold range carried into the prepared block's style spans"
+            prepared.blocks[0]
+                .style_spans
+                .iter()
+                .any(|s| s.foreground == Some(0xFFCC2020)),
+            "colour range carried into the prepared block's style spans"
         );
         assert!(
-            !prepared.blocks[1].style_spans.iter().any(|s| s.bold),
-            "regular block has no bold style spans"
+            prepared.blocks[1]
+                .style_spans
+                .iter()
+                .all(|s| s.foreground.is_none()),
+            "plain block has no coloured style spans"
         );
     }
 

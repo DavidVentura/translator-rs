@@ -5,9 +5,7 @@ use regex::Regex;
 
 use crate::engine::TranslationEngine;
 use crate::language_detect::detect_language_robust_code;
-use crate::translate::{
-    TranslationWithAlignment, identity_char_alignments, resolve_translation_plan_in_snapshot,
-};
+use crate::translate::resolve_translation_plan_in_snapshot;
 use translator_core::api::{LanguageCode, ScriptedLanguage};
 use translator_core::catalog::CatalogSnapshot;
 
@@ -226,51 +224,6 @@ pub fn translate_mixed_texts_in_snapshot(
         translations,
         nothing_reason: None,
     })
-}
-
-/// Alignment-returning [`translate_mixed_texts_in_snapshot`]: each returned translation carries
-/// the model's token alignments so the live overlay can project per-word bold from the source
-/// onto the translated text. Passthrough inputs map onto themselves with identity char
-/// alignments; batched inputs run the plan with alignment. Internal (the FFI surface uses the
-/// alignment-free [`MixedTextTranslationResult`]).
-pub fn translate_mixed_texts_with_alignment_in_snapshot(
-    engine: &mut TranslationEngine,
-    snapshot: &CatalogSnapshot,
-    inputs: &[String],
-    forced_source_code: Option<&str>,
-    target_code: &str,
-    available_language_codes: &[String],
-) -> Result<Vec<TranslationWithAlignment>, String> {
-    let available_languages = resolve_available_languages(snapshot, available_language_codes);
-    let routing_plan = plan_batch_text_translation(
-        inputs,
-        forced_source_code,
-        target_code,
-        &available_languages,
-    );
-
-    let mut translations = routing_plan
-        .passthrough_texts
-        .into_iter()
-        .map(|text| TranslationWithAlignment {
-            alignments: identity_char_alignments(&text),
-            source_text: text.clone(),
-            translated_text: text,
-        })
-        .collect::<Vec<_>>();
-
-    for batch in routing_plan.batches {
-        let Some(plan) = resolve_translation_plan_in_snapshot(
-            snapshot,
-            &batch.source_language_code,
-            target_code,
-        ) else {
-            continue;
-        };
-        translations.extend(engine.translate_with_alignment(&plan, &batch.texts)?);
-    }
-
-    Ok(translations)
 }
 
 #[cfg(test)]

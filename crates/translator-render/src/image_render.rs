@@ -19,8 +19,8 @@ use std::sync::Arc;
 use crate::font_provider::{FontHandle, FontProvider, FontRequest};
 use crate::text_shape::{self, DirRun, ShapedGlyph, segment_runs};
 use translator_core::ocr::{
-    LineDecoration, OrientedRect, OverlayLayoutMode, PositionedWord, PreparedImageOverlay,
-    PreparedTextBlock, PreparedTextLine,
+    OrientedRect, OverlayLayoutMode, PositionedWord, PreparedImageOverlay, PreparedTextBlock,
+    PreparedTextLine,
 };
 use translator_core::script::Script;
 
@@ -272,7 +272,7 @@ pub struct FontCache {
     /// of the same font per run without this.
     faces: HashMap<FontHandle, Option<Face<'static>>>,
     fonts: HashMap<FontHandle, Option<Arc<Vec<u8>>>>,
-    chains: HashMap<(Script, bool, bool, bool), Vec<FontHandle>>,
+    chains: HashMap<Script, Vec<FontHandle>>,
     /// Small dense id per font handle, so the glyph-atlas key is cheap ints.
     font_ids: HashMap<FontHandle, u32>,
     next_font_id: u32,
@@ -370,20 +370,16 @@ impl FontCache {
     fn chain_for(
         &mut self,
         script: Script,
-        bold: bool,
-        italic: bool,
-        monospace: bool,
         language: &str,
         fonts: &dyn FontProvider,
     ) -> &[FontHandle] {
-        let key = (script, bold, italic, monospace);
-        self.chains.entry(key).or_insert_with(|| {
+        self.chains.entry(script).or_insert_with(|| {
             fonts.locate(&FontRequest {
                 script,
                 language: language.to_string(),
-                bold,
-                italic,
-                monospace,
+                bold: false,
+                italic: false,
+                monospace: false,
             })
         })
     }
@@ -689,31 +685,10 @@ struct LaidLine {
     foreground_argb: u32,
 }
 
-/// The fitted layout of one block: chosen font size, whether the block draws bold, and its
-/// laid-out lines.
+/// The fitted layout of one block: chosen font size and its laid-out lines.
 struct BlockLayout {
     size: f32,
-    bold: bool,
     lines: Vec<LaidLine>,
-}
-
-/// Bold spans of `block.style_spans`, rebased onto the trimmed translated string (style spans
-/// index the untrimmed text). A whole-bold block is one `[0, len)` span.
-fn block_bold_spans(block: &PreparedTextBlock) -> Vec<(usize, usize)> {
-    let translated = block.translated_text.trim();
-    let trim_lead = block.translated_text.len() - block.translated_text.trim_start().len();
-    block
-        .style_spans
-        .iter()
-        .filter(|s| s.bold)
-        .filter_map(|s| {
-            let start = (s.start as usize).saturating_sub(trim_lead);
-            let end = (s.end as usize)
-                .saturating_sub(trim_lead)
-                .min(translated.len());
-            (start < end).then_some((start, end))
-        })
-        .collect()
 }
 
 /// A block-level fallback colour from the first line's geometric core. Used by the vertical layout,
@@ -734,28 +709,8 @@ fn line_core_color(source_line: &PreparedTextLine, block: &PreparedTextBlock) ->
         .unwrap_or_else(|| block_core_color(block))
 }
 
-/// Decorated spans of `block.style_spans`, rebased onto the trimmed translated string (same
-/// rebasing as [`block_bold_spans`]). Each carries the under/strike/over-line to draw over that
-/// byte run.
-fn block_decoration_spans(block: &PreparedTextBlock) -> Vec<(usize, usize, LineDecoration)> {
-    let translated = block.translated_text.trim();
-    let trim_lead = block.translated_text.len() - block.translated_text.trim_start().len();
-    block
-        .style_spans
-        .iter()
-        .filter_map(|s| {
-            let dec = s.decoration?;
-            let start = (s.start as usize).saturating_sub(trim_lead);
-            let end = (s.end as usize)
-                .saturating_sub(trim_lead)
-                .min(translated.len());
-            (start < end).then_some((start, end, dec))
-        })
-        .collect()
-}
-
 /// Emphasis colour-override spans of `block.style_spans`, rebased onto the trimmed translated
-/// string (same rebasing as [`block_bold_spans`]). Only spans with an explicit `foreground`; the
+/// string (style spans index the untrimmed text). Only spans with an explicit `foreground`; the
 /// rest inherit the line's geometric core at render.
 fn block_color_spans(block: &PreparedTextBlock) -> Vec<(usize, usize, u32)> {
     let translated = block.translated_text.trim();
@@ -787,9 +742,6 @@ fn layout_per_line(
         return None;
     }
     let language = &opts.language;
-    // Break/size shaping uses one weight; pick bold when any run is bold (conservative — bold is
-    // wider, so lines won't overflow when the real runs are mixed).
-    let bold = !block_bold_spans(block).is_empty();
     let mut size = block
         .layout_hints
         .suggested_font_size_px
@@ -799,8 +751,7 @@ fn layout_per_line(
     // size-shrink loop.
     let shaped_full = {
         let chain_fn = |script: Script, c: &mut FontCache| -> Vec<FontHandle> {
-            c.chain_for(script, bold, false, false, language, fonts)
-                .to_vec()
+            c.chain_for(script, language, fonts).to_vec()
         };
         let mut chain_fn = chain_fn;
         shape_line(translated, &mut chain_fn, cache)
@@ -834,7 +785,7 @@ fn layout_per_line(
             foreground_argb: line_core_color(pl, block),
         })
         .collect();
-    Some(BlockLayout { size, bold, lines })
+    Some(BlockLayout { size, lines })
 }
 
 /// Vertical CJK layout: wrap the translated text into top-to-bottom columns within the block
@@ -853,8 +804,6 @@ fn layout_vertical(
         return None;
     }
     let language = &opts.language;
-    // Vertical CJK keeps one weight per block (no per-glyph runs); bold if any run is bold.
-    let bold = block.style_spans.iter().any(|s| s.bold);
     let mut size = block
         .layout_hints
         .suggested_font_size_px
@@ -874,7 +823,7 @@ fn layout_vertical(
 
     let lines_text = loop {
         let candidate = wrap_into_block(translated, bh, size);
-        let line_h = estimate_line_height(translated, size, language, bold, cache, fonts);
+        let line_h = estimate_line_height(translated, size, language, cache, fonts);
         if line_h <= 0.0 {
             return None;
         }
@@ -888,7 +837,7 @@ fn layout_vertical(
         size -= 1.0;
     };
 
-    let line_h = estimate_line_height(translated, size, language, bold, cache, fonts);
+    let line_h = estimate_line_height(translated, size, language, cache, fonts);
     // Baseline offset within the transposed rect; in image space it advances leftward from the
     // block's right edge. 0.8 leaves the same ascender room the horizontal layout reserves below
     // the top edge.
@@ -913,7 +862,7 @@ fn layout_vertical(
             }
         })
         .collect();
-    Some(BlockLayout { size, bold, lines })
+    Some(BlockLayout { size, lines })
 }
 
 /// Collects the per-word boxes a render pass emits, carrying the running visual-line index across
@@ -956,10 +905,7 @@ fn render_per_line(
         return;
     };
     let translated = block.translated_text.trim();
-    let bold_spans = block_bold_spans(block);
-    let decoration_spans = block_decoration_spans(block);
     let color_spans = block_color_spans(block);
-    let bold = layout.bold;
     let size = layout.size;
     let language = opts.language.clone();
 
@@ -970,28 +916,22 @@ fn render_per_line(
             continue;
         }
         let chain_fn = |script: Script, c: &mut FontCache| -> Vec<FontHandle> {
-            c.chain_for(script, bold, false, false, &language, fonts)
-                .to_vec()
+            c.chain_for(script, &language, fonts).to_vec()
         };
         let mut chain_fn = chain_fn;
         let line_shape = shape_line(line_text, &mut chain_fn, cache);
         if line_shape.runs.is_empty() {
             continue;
         }
-        // Locate this line inside `translated` so the block's bold spans map to line-local
+        // Locate this line inside `translated` so the block's colour spans map to line-local
         // byte offsets. Lines are word slices of `translated` in order, so search forward.
         let line_start = translated[span_cursor..]
             .find(line_text.as_str())
             .map(|p| span_cursor + p)
             .unwrap_or(span_cursor);
         span_cursor = line_start + line_text.len();
-        let segments = split_line_by_style(
-            line_text,
-            line_start,
-            &bold_spans,
-            &color_spans,
-            line.foreground_argb,
-        );
+        let segments =
+            split_line_by_color(line_text, line_start, &color_spans, line.foreground_argb);
         // Origin in image space at line-local cursor=0 along the baseline. In line-local
         // coords this point is at u=-width/2 (left edge); the v coord is chosen so the
         // glyph mass (ascent + descent) is centered on the rect's centre. For a rect
@@ -1011,21 +951,15 @@ fn render_per_line(
         // perp_down direction (line-local +v) in image space is (-sin, cos).
         let mut origin_x = oriented.cx - half_w * cos + v_from_center * (-sin);
         let mut origin_y = oriented.cy - half_w * sin + v_from_center * cos;
-        // Baseline origin (line-local u=0) before the segment loop advances the pen — the anchor
-        // the line decorations are drawn from.
-        let (baseline_x0, baseline_y0) = (origin_x, origin_y);
-        // Draw each bold/regular run with its own font chain, advancing the baseline cursor by the
-        // run's width so mixed-weight lines (a bold lead-in, a bold term) render in the right faces
-        // instead of one weight for the whole block. `cum_px[i]` records the reading-axis advance
-        // to byte `i` as glyphs are placed, so word carving reuses the same geometry (bold runs are
-        // wider than regular ones, and that difference must land in the boxes too).
+        // Draw each colour run on its own, advancing the baseline cursor by the run's width.
+        // `cum_px[i]` records the reading-axis advance to byte `i` as glyphs are placed, so word
+        // carving reuses the same geometry.
         let mut cum_px = vec![0.0f32; line_text.len() + 1];
         let mut acc = 0.0f32;
         let mut byte = 0usize;
-        for (seg_text, seg_bold, seg_color) in &segments {
+        for (seg_text, seg_color) in &segments {
             let chain_fn = |script: Script, c: &mut FontCache| -> Vec<FontHandle> {
-                c.chain_for(script, *seg_bold, false, false, &language, fonts)
-                    .to_vec()
+                c.chain_for(script, &language, fonts).to_vec()
             };
             let mut chain_fn = chain_fn;
             let seg_shape = shape_line(seg_text, &mut chain_fn, cache);
@@ -1055,131 +989,30 @@ fn render_per_line(
         if let Some(carver) = words.as_deref_mut() {
             carver.carve_line(line_text, &oriented, &cum_px);
         }
-
-        // Line decorations (under/strike/over). Only the CPU canvas path draws them; the GPU
-        // collector composites atlas glyph quads and has no solid-quad primitive, and the live
-        // path it feeds doesn't detect decoration yet.
-        if let GlyphSink::Canvas {
-            canvas,
-            width,
-            height,
-        } = sink
-        {
-            for (ds, de, dec) in line_decorations(&decoration_spans, line_start, line_text.len()) {
-                let u0 = cum_px[ds];
-                let u1 = cum_px[de];
-                if u1 <= u0 {
-                    continue;
-                }
-                draw_decoration(
-                    canvas,
-                    *width,
-                    *height,
-                    (baseline_x0, baseline_y0),
-                    (cos, sin),
-                    (u0, u1),
-                    decoration_offset(dec, ascent_px, descent_px, size),
-                    (size * 0.06).max(1.0),
-                    line.foreground_argb,
-                );
-            }
-        }
     }
 }
 
-/// Clip the block's decoration spans to one line (`line_start` is the line's byte offset within
-/// the trimmed translated text) and rebase them to line-local byte ranges.
-fn line_decorations(
-    spans: &[(usize, usize, LineDecoration)],
-    line_start: usize,
-    line_len: usize,
-) -> Vec<(usize, usize, LineDecoration)> {
-    let line_end = line_start + line_len;
-    spans
-        .iter()
-        .filter_map(|&(s, e, dec)| {
-            let s = s.max(line_start);
-            let e = e.min(line_end);
-            (s < e).then_some((s - line_start, e - line_start, dec))
-        })
-        .collect()
-}
-
-/// Signed cross-reading offset (image px, line-local +v = downward) of a decoration line from the
-/// baseline: underline just below it, overline at the cap top, strikethrough through the x-height.
-fn decoration_offset(dec: LineDecoration, ascent_px: f32, descent_px: f32, size: f32) -> f32 {
-    match dec {
-        LineDecoration::Underline => (descent_px * 0.6).max(size * 0.1),
-        LineDecoration::Strikethrough => -size * 0.28,
-        LineDecoration::Overline => -ascent_px,
-    }
-}
-
-/// Fill a thin rotated rectangle (a decoration line) into the RGBA canvas. The rect runs along the
-/// reading direction `(cos, sin)` from `u0` to `u1` at cross-reading offset `d` from the baseline
-/// anchor, `thickness` px tall. Opaque write — a decoration line is solid ink in the text colour.
-#[allow(clippy::too_many_arguments)]
-fn draw_decoration(
-    canvas: &mut [u8],
-    width: u32,
-    height: u32,
-    (baseline_x0, baseline_y0): (f32, f32),
-    (cos, sin): (f32, f32),
-    (u0, u1): (f32, f32),
-    d: f32,
-    thickness: f32,
-    color_argb: u32,
-) {
-    let u_mid = (u0 + u1) * 0.5;
-    let cx = baseline_x0 + cos * u_mid + (-sin) * d;
-    let cy = baseline_y0 + sin * u_mid + cos * d;
-    let hw = (u1 - u0) * 0.5;
-    let hh = (thickness * 0.5).max(0.5);
-    let bytes = color_argb.to_ne_bytes();
-    let reach = hw.max(hh) + 1.0;
-    let x_lo = ((cx - reach).floor().max(0.0)) as u32;
-    let x_hi = ((cx + reach).ceil().min(width as f32)) as u32;
-    let y_lo = ((cy - reach).floor().max(0.0)) as u32;
-    let y_hi = ((cy + reach).ceil().min(height as f32)) as u32;
-    for y in y_lo..y_hi {
-        for x in x_lo..x_hi {
-            let dx = x as f32 + 0.5 - cx;
-            let dy = y as f32 + 0.5 - cy;
-            let lx = dx * cos + dy * sin;
-            let ly = -dx * sin + dy * cos;
-            if lx.abs() <= hw && ly.abs() <= hh {
-                let idx = ((y * width + x) * 4) as usize;
-                canvas[idx..idx + 4].copy_from_slice(&bytes);
-            }
-        }
-    }
-}
-
-/// Split a rendered line into consecutive `(text, is_bold, colour)` runs by the block's bold and
-/// emphasis-colour byte spans (`line_start` is the line's byte offset within the trimmed translated
-/// text). A run boundary falls wherever weight *or* colour flips; coalesces matching chars. Colour
+/// Split a rendered line into consecutive `(text, colour)` runs by the block's emphasis-colour
+/// byte spans (`line_start` is the line's byte offset within the trimmed translated text). Colour
 /// is the emphasis override where one covers the byte, otherwise the line's geometric core.
-fn split_line_by_style(
+fn split_line_by_color(
     line: &str,
     line_start: usize,
-    bold: &[(usize, usize)],
     colors: &[(usize, usize, u32)],
     line_core: u32,
-) -> Vec<(String, bool, u32)> {
-    let is_bold_at = |gb: usize| bold.iter().any(|&(s, e)| gb >= s && gb < e);
+) -> Vec<(String, u32)> {
     let color_at = |gb: usize| {
         colors
             .iter()
             .find_map(|&(s, e, c)| (gb >= s && gb < e).then_some(c))
             .unwrap_or(line_core)
     };
-    let mut segs: Vec<(String, bool, u32)> = Vec::new();
+    let mut segs: Vec<(String, u32)> = Vec::new();
     for (i, ch) in line.char_indices() {
-        let b = is_bold_at(line_start + i);
         let c = color_at(line_start + i);
         match segs.last_mut() {
-            Some((s, sb, sc)) if *sb == b && *sc == c => s.push(ch),
-            _ => segs.push((ch.to_string(), b, c)),
+            Some((s, sc)) if *sc == c => s.push(ch),
+            _ => segs.push((ch.to_string(), c)),
         }
     }
     segs
@@ -1466,11 +1299,10 @@ fn render_vertical_block_rect(
         if line.text.trim().is_empty() {
             continue;
         }
-        // The vertical path draws the whole column in the block weight (it doesn't split bold
-        // runs), so word carving shapes it the same way — one whole-line shape drives both.
+        // The vertical path doesn't split colour runs, so one whole-line shape drives both the
+        // drawing and the word carving.
         let chain_fn = |script: Script, c: &mut FontCache| -> Vec<FontHandle> {
-            c.chain_for(script, layout.bold, false, false, &language, fonts)
-                .to_vec()
+            c.chain_for(script, &language, fonts).to_vec()
         };
         let mut chain_fn = chain_fn;
         let line_shape = shape_line(&line.text, &mut chain_fn, cache);
@@ -1508,13 +1340,11 @@ fn estimate_line_height(
     text: &str,
     size: f32,
     language: &str,
-    bold: bool,
     cache: &mut FontCache,
     fonts: &dyn FontProvider,
 ) -> f32 {
     let chain_fn = |script: Script, c: &mut FontCache| -> Vec<FontHandle> {
-        c.chain_for(script, bold, false, false, language, fonts)
-            .to_vec()
+        c.chain_for(script, language, fonts).to_vec()
     };
     let mut chain_fn = chain_fn;
     let probe = shape_line(text, &mut chain_fn, cache);
@@ -1988,17 +1818,15 @@ mod word_box_tests {
     use super::*;
     use translator_core::ocr::{
         OrientedRect, OverlayLayoutHints, OverlayLayoutMode, PreparedImageOverlay,
-        PreparedTextBlock, PreparedTextLine, Rect, StyleKind, StyleRange,
+        PreparedTextBlock, PreparedTextLine, Rect, StyleRange,
     };
 
     const REGULAR: &str = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
-    const BOLD: &str = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
 
-    struct WeightFonts;
-    impl FontProvider for WeightFonts {
-        fn locate(&self, req: &FontRequest) -> Vec<FontHandle> {
-            let path = if req.bold { BOLD } else { REGULAR };
-            vec![FontHandle::from(path)]
+    struct RegularFont;
+    impl FontProvider for RegularFont {
+        fn locate(&self, _req: &FontRequest) -> Vec<FontHandle> {
+            vec![FontHandle::from(REGULAR)]
         }
     }
 
@@ -2035,12 +1863,11 @@ mod word_box_tests {
         runs
     }
 
-    /// Regression for the per-word box drift on mixed-weight lines: a bold prefix used to widen the
-    /// whole-line shaping the boxes were carved from, sliding every later word's box right of its
-    /// drawn glyphs (the error grew along the line). Each word box must sit on its own ink.
+    /// A line is drawn one colour run at a time. Each word box must sit on its own ink, whichever
+    /// run drew it.
     #[test]
-    fn translated_word_boxes_track_glyphs_with_a_bold_prefix() {
-        if !std::path::Path::new(REGULAR).exists() || !std::path::Path::new(BOLD).exists() {
+    fn translated_word_boxes_track_glyphs_with_a_coloured_prefix() {
+        if !std::path::Path::new(REGULAR).exists() {
             eprintln!("DejaVu fonts missing; skipping");
             return;
         }
@@ -2079,13 +1906,13 @@ mod word_box_tests {
                 layout_mode: OverlayLayoutMode::PerLine,
                 suggested_font_size_px: 40.0,
             },
-            // "Aaaa" (bytes 0..4) bold; the rest regular.
+            // "Aaaa" (bytes 0..4) red; the rest in the line colour.
             style_spans: translator_core::ocr::style_spans_from_styles(
                 text.len(),
                 &[StyleRange {
                     start: 0,
                     end: 4,
-                    kind: StyleKind::Bold,
+                    argb: translator_core::ocr::argb(200, 30, 30),
                 }],
             ),
             source_style_spans: Vec::new(),
@@ -2102,7 +1929,7 @@ mod word_box_tests {
         };
 
         let rendered =
-            render_overlay(&prepared, &WeightFonts, &RenderOptions::default()).expect("render");
+            render_overlay(&prepared, &RegularFont, &RenderOptions::default()).expect("render");
         let ink = ink_word_ranges(&rendered.rgba_bytes, w, h, 8);
         assert_eq!(
             ink.len(),
@@ -2202,7 +2029,7 @@ mod word_box_tests {
             translated_words: Vec::new(),
         };
         let rendered =
-            render_overlay(&prepared, &WeightFonts, &RenderOptions::default()).expect("render");
+            render_overlay(&prepared, &RegularFont, &RenderOptions::default()).expect("render");
 
         // Darkest glyph-core pixel in each line's band ≈ that line's ink level (a fully covered
         // stem pixel takes the core colour exactly; anti-aliased edges only lighten it).
@@ -2277,7 +2104,7 @@ mod word_box_tests {
                 &[StyleRange {
                     start: 6,
                     end: 11,
-                    kind: StyleKind::Color(red),
+                    argb: red,
                 }],
             ),
             source_style_spans: Vec::new(),
@@ -2292,7 +2119,7 @@ mod word_box_tests {
             source_words: Vec::new(),
             translated_words: Vec::new(),
         };
-        let r = render_overlay(&prepared, &WeightFonts, &RenderOptions::default()).expect("render");
+        let r = render_overlay(&prepared, &RegularFont, &RenderOptions::default()).expect("render");
 
         // Red glyph pixels (canvas R = byte 2 high, B = byte 0 low) and their x-range; plus the
         // x-range of all inked (non-white) pixels.

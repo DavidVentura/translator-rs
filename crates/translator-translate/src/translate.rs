@@ -225,28 +225,6 @@ impl<'a> Translator<'a> {
         .map_err(TranslatorError::translation)
     }
 
-    pub fn translate_mixed_texts_with_alignment(
-        &mut self,
-        inputs: &[String],
-        forced_source_code: Option<&LanguageCode>,
-        target_code: &LanguageCode,
-        available_language_codes: &[LanguageCode],
-    ) -> Result<Vec<TranslationWithAlignment>, TranslatorError> {
-        let available_language_codes = available_language_codes
-            .iter()
-            .map(|code| code.as_str().to_string())
-            .collect::<Vec<_>>();
-        crate::routing::translate_mixed_texts_with_alignment_in_snapshot(
-            self.engine,
-            self.snapshot,
-            inputs,
-            forced_source_code.map(LanguageCode::as_str),
-            target_code.as_str(),
-            &available_language_codes,
-        )
-        .map_err(TranslatorError::translation)
-    }
-
     /// Alignment translation for documents, with cancellation + per-sentence
     /// progress. `Ok(None)` means no translation plan (passthrough); a
     /// cancelled run errors with `TranslatorErrorKind::Cancelled`.
@@ -395,7 +373,7 @@ fn char_byte_offsets(s: &str) -> Vec<usize> {
 
 /// Project source byte ranges onto the translation via the char-offset alignments: each
 /// source range becomes the byte span covering every target token aligned to a source token
-/// it overlaps. Used to carry per-word bold from the OCR source text onto the translated
+/// it overlaps. Used to carry emphasis colours from the OCR source text onto the translated
 /// text. Returns coalesced, sorted target byte ranges; empty when there are no alignments.
 pub fn remap_byte_ranges_through_alignment(
     src_ranges: &[(u32, u32)],

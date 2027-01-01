@@ -17,9 +17,7 @@
 //!   that fools contour PCA.
 //!
 //! These feed paragraph grouping (a glyph-stable size/position beats the wobbly
-//! detection box). The same matte can later yield more metrics — stroke width for
-//! bold detection, slant for italics — so this is the line's text-metric layer,
-//! not a matting detail.
+//! detection box), so this is the line's text-metric layer, not a matting detail.
 //!
 //! Everything here is computed in the matte's rectified strip space (the ink
 //! model's per-line output: `mw` columns spanning the box width along the reading
@@ -30,7 +28,7 @@
 
 use image::{GrayImage, RgbaImage};
 
-use translator_core::ocr::{LineDecoration, OrientedRect, argb};
+use translator_core::ocr::{OrientedRect, argb};
 
 /// Matte alpha at or above which a texel counts as ink. The single source of truth for
 /// "what is ink"; the erase path's `color_matting::INK_ALPHA_CUT` aliases it.
@@ -108,34 +106,19 @@ pub fn clamp_lean_to_frame(measured: f32, aspect: f32, frame: f32) -> f32 {
 /// degenerate matte, not a steeper line.
 const MAX_TILT_RADIANS: f32 = 0.26; // ~15°
 /// The confident stroke *core*: texels at or above this fraction of the line's own peak
-/// alpha. Used for both stroke-width geometry and bold pooling (via `stroke_core_cut`) — the
-/// feather drops out either way, and gating bold on the core stops anti-aliased edge pixels
-/// (low, ambiguous bold values) from dragging the pooled mean down on thick display words.
+/// alpha. Used for both stroke-width geometry and emphasis colours (via `stroke_core_cut`) — the
+/// anti-aliased feather drops out either way.
 const STROKE_CORE_FRAC: f32 = 0.6;
 
 /// Per-line core alpha cut from the line's peak matte alpha. One definition of "the stroke
-/// core" for stroke-width geometry and bold pooling, floored at `INK_CUT` for a near-empty matte.
+/// core" for stroke-width geometry and emphasis colours, floored at `INK_CUT` for a near-empty matte.
 pub fn stroke_core_cut(peak_alpha: u8) -> u8 {
     ((peak_alpha as f32 * STROKE_CORE_FRAC) as u8).max(INK_CUT as u8)
 }
-/// Need at least this many ink pixels to trust a pooled bold estimate.
-pub const INK_BOLD_MIN_PX: u64 = 30;
-/// Mean pooled bold (0..1) at or above which a word/line counts as bold.
-pub const MODEL_BOLD_THRESHOLD: f32 = 0.65;
 /// A firing gap wider than this multiple of the line's median character advance starts a
 /// new word — the fallback for recognizer models/charsets that under-emit the space class.
 /// Above typical kerning and letter-spacing jitter, below a true inter-word gap.
 pub const WORD_GAP_FACTOR: f32 = 1.8;
-/// Rule channel (ch2) value above which a texel counts as part of a line decoration. Matches the
-/// cut the bold pool uses to *exclude* rule pixels, so the two channels partition the same ink.
-const RULE_CUT: u8 = 127;
-/// Minimum rule-active pixels under a word to call it decorated — below this it's stray firing,
-/// not a line.
-const RULE_MIN_PX: u64 = 10;
-/// Minimum mean rule-active pixels per reading-axis column over a word's window. A real
-/// under/strike/over-line runs the width of the word (≈1–3px tall in every column), so its mean
-/// clears this comfortably; sparse noise does not.
-const RULE_MIN_COVERAGE: f32 = 0.45;
 /// Minimum core-ink pixels a word's colour histogram needs before its colour is trusted.
 const EMPHASIS_MIN_PX: u64 = 8;
 /// Chromatic (luminance-invariant) distance from the line's dominant ink at which a word counts as
@@ -144,166 +127,6 @@ const EMPHASIS_MIN_PX: u64 = 8;
 /// the geometric per-line core's job); only a genuine *hue* change does. Above sensor/JPEG chroma
 /// noise (~±15 per opponent channel), well below a real red/blue/green word (≈150+).
 const EMPHASIS_CHROMA_DIST: u32 = 60;
-
-/// Per-reading-axis-column reduction of an ink strip's bold channel: for each strip column,
-/// the matte-gated sum of the bold channel and the count of ink pixels, prefix-summed so any
-/// reading-axis fraction window pools in O(1). The strip's height never escapes pooling, so
-/// this is all the live acquire stage needs to keep to recover per-word bold at rec time —
-/// far smaller than the 2-D strips, and indexed by the same reading-axis fraction the CTC
-/// firings use.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BoldProfile {
-    width: u32,
-    /// `psum[x]` = Σ bold over ink pixels in columns `[0, x)`; length `width + 1`.
-    psum: Vec<u64>,
-    /// `pcount[x]` = ink pixel count in columns `[0, x)`; length `width + 1`.
-    pcount: Vec<u64>,
-}
-
-impl BoldProfile {
-    pub fn from_strip(bold: &GrayImage, matte: &GrayImage) -> Option<Self> {
-        if bold.dimensions() != matte.dimensions() || matte.width() == 0 {
-            return None;
-        }
-        let (w, h) = matte.dimensions();
-        let core = stroke_core_cut(matte.iter().copied().max().unwrap_or(0));
-        let mut psum = vec![0u64; w as usize + 1];
-        let mut pcount = vec![0u64; w as usize + 1];
-        for x in 0..w {
-            let (mut s, mut c) = (0u64, 0u64);
-            for y in 0..h {
-                if matte.get_pixel(x, y)[0] >= core {
-                    s += bold.get_pixel(x, y)[0] as u64;
-                    c += 1;
-                }
-            }
-            psum[x as usize + 1] = psum[x as usize] + s;
-            pcount[x as usize + 1] = pcount[x as usize] + c;
-        }
-        Some(Self {
-            width: w,
-            psum,
-            pcount,
-        })
-    }
-
-    pub fn width(&self) -> u32 {
-        self.width
-    }
-
-    /// Mean bold (0..1) over the whole strip's ink, or `None` when there is too little ink to
-    /// trust — the whole-line fallback weight, matching `ppocr::InkStrip::pooled_bold`.
-    pub fn whole_pooled_bold(&self) -> Option<f32> {
-        let n = self.pcount[self.width as usize];
-        (n >= INK_BOLD_MIN_PX).then(|| self.psum[self.width as usize] as f32 / n as f32 / 255.0)
-    }
-
-    /// Mean bold probability (0..1) over the ink pixels in the reading-axis fraction window
-    /// `[frac_lo, frac_hi)`. 0.0 when the window has no ink.
-    fn pool(&self, frac_lo: f32, frac_hi: f32) -> f32 {
-        let w = self.width as f32;
-        let x0 = (frac_lo * w).floor().clamp(0.0, w) as usize;
-        let x1 = (frac_hi * w).ceil().clamp(0.0, w) as usize;
-        let n = self.pcount[x1] - self.pcount[x0];
-        if n == 0 {
-            return 0.0;
-        }
-        (self.psum[x1] - self.psum[x0]) as f32 / n as f32 / 255.0
-    }
-}
-
-/// Per-reading-axis-column reduction of an ink strip's rule channel (ch2 — under/strike/over-line
-/// coverage): for each column, the count of rule-active pixels and their summed row, prefix-summed
-/// so any reading-axis fraction window pools in O(1). Carries the matte's central ink band
-/// (`band_mid` ± `band_half`) so a pooled rule's mean row can be classified — below the band it's
-/// an underline, through it a strikethrough, above it an overline.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RuleProfile {
-    width: u32,
-    /// `rcount[x]` = rule-active pixel count in columns `[0, x)`; length `width + 1`.
-    rcount: Vec<u64>,
-    /// `rysum[x]` = Σ row over rule-active pixels in columns `[0, x)`; length `width + 1`.
-    rysum: Vec<u64>,
-    band_mid: f32,
-    band_half: f32,
-}
-
-impl RuleProfile {
-    pub fn from_strip(rule: &GrayImage, matte: &GrayImage) -> Option<Self> {
-        if rule.dimensions() != matte.dimensions() || matte.width() == 0 {
-            return None;
-        }
-        let (w, h) = matte.dimensions();
-        // Matte ink central band (ink-weighted mean row + std): the typographic reference the
-        // rule's vertical position is judged against. Glyph ink only — the rule lives in ch2, so
-        // an under/over-line doesn't drag this band toward itself.
-        let (mut wsum, mut wy, mut wyy) = (0f64, 0f64, 0f64);
-        for y in 0..h {
-            for x in 0..w {
-                if matte.get_pixel(x, y)[0] as u16 >= INK_CUT {
-                    wsum += 1.0;
-                    wy += y as f64;
-                    wyy += (y as f64) * (y as f64);
-                }
-            }
-        }
-        if wsum < 1.0 {
-            return None;
-        }
-        let mean = wy / wsum;
-        let band_mid = mean as f32;
-        let band_half = ((wyy / wsum - mean * mean).max(0.0).sqrt() as f32).max(1.0);
-
-        let mut rcount = vec![0u64; w as usize + 1];
-        let mut rysum = vec![0u64; w as usize + 1];
-        for x in 0..w {
-            let (mut c, mut ys) = (0u64, 0u64);
-            for y in 0..h {
-                if rule.get_pixel(x, y)[0] > RULE_CUT {
-                    c += 1;
-                    ys += y as u64;
-                }
-            }
-            rcount[x as usize + 1] = rcount[x as usize] + c;
-            rysum[x as usize + 1] = rysum[x as usize] + ys;
-        }
-        Some(Self {
-            width: w,
-            rcount,
-            rysum,
-            band_mid,
-            band_half,
-        })
-    }
-
-    pub fn width(&self) -> u32 {
-        self.width
-    }
-
-    /// The decoration over the reading-axis fraction window `[frac_lo, frac_hi)`, or `None` when
-    /// the rule channel doesn't cover enough of the window to be a line. Strip rows increase
-    /// downward, so a mean row below the matte band is an underline and above it an overline.
-    fn classify(&self, frac_lo: f32, frac_hi: f32) -> Option<LineDecoration> {
-        let w = self.width as f32;
-        let x0 = (frac_lo * w).floor().clamp(0.0, w) as usize;
-        let x1 = (frac_hi * w).ceil().clamp(0.0, w) as usize;
-        if x1 <= x0 {
-            return None;
-        }
-        let n = self.rcount[x1] - self.rcount[x0];
-        if n < RULE_MIN_PX || (n as f32 / (x1 - x0) as f32) < RULE_MIN_COVERAGE {
-            return None;
-        }
-        let mean_y = (self.rysum[x1] - self.rysum[x0]) as f32 / n as f32;
-        Some(if mean_y >= self.band_mid + self.band_half {
-            LineDecoration::Underline
-        } else if mean_y <= self.band_mid - self.band_half {
-            LineDecoration::Overline
-        } else {
-            LineDecoration::Strikethrough
-        })
-    }
-}
 
 /// Median reading-axis advance between consecutive firings (robust to the few large
 /// inter-word gaps). Returns 1.0 for fewer than two firings, disabling gap splitting.
@@ -348,17 +171,11 @@ fn firing_word_units(firings: &[(char, f32)]) -> Vec<(usize, usize)> {
     units
 }
 
-/// Bold byte ranges within `text`, from CTC firings paired with the ink bold profile. Word
-/// units come from the firings (space class / gaps for space scripts, per glyph for CJK);
-/// each unit's reading-axis window is pooled over the bold profile and, if it clears
-/// `threshold`, the matching text word's byte range is emitted. Units map onto text words
-/// positionally; returns empty (caller falls back to a per-line estimate) if the firings
-/// are absent or the unit and word counts disagree.
 /// Pair CTC firings with `text`'s words. Returns `(firing index ranges, text byte ranges)`,
 /// one entry each per word and positionally aligned, or `None` when the counts disagree (RTL
 /// or multi-chunk lines whose firings don't line up 1:1 with the text). For CJK each glyph is
 /// its own unit; for spaced scripts units come from the recognizer's space class / firing
-/// gaps. Shared by [`word_bold_ranges`] and [`firing_word_boxes`].
+/// gaps. Shared by [`firing_unit_windows`] and [`firing_word_boxes`].
 fn firing_units_and_words(
     text: &str,
     firings: &[(char, f32)],
@@ -473,46 +290,9 @@ pub fn firing_word_boxes(
         .collect()
 }
 
-pub fn word_bold_ranges(
-    text: &str,
-    firings: &[(char, f32)],
-    is_cjk: bool,
-    profile: &BoldProfile,
-    threshold: f32,
-) -> Vec<(u32, u32)> {
-    if profile.width() == 0 {
-        return Vec::new();
-    }
-    firing_unit_windows(text, firings, is_cjk)
-        .into_iter()
-        .filter(|(_, (lo, hi))| profile.pool(*lo, *hi) >= threshold)
-        .map(|(range, _)| range)
-        .collect()
-}
-
-/// Per-word line decorations within `text`, from CTC firings paired with the ink rule channel:
-/// the same word units as [`word_bold_ranges`], each unit's reading-axis window classified by
-/// [`RuleProfile::classify`] into an under/strike/over-line (or nothing). Empty when firings are
-/// absent or don't align 1:1 with the text.
-pub fn word_decoration_ranges(
-    text: &str,
-    firings: &[(char, f32)],
-    is_cjk: bool,
-    profile: &RuleProfile,
-) -> Vec<(u32, u32, LineDecoration)> {
-    if profile.width() == 0 {
-        return Vec::new();
-    }
-    firing_unit_windows(text, firings, is_cjk)
-        .into_iter()
-        .filter_map(|((bs, be), (lo, hi))| profile.classify(lo, hi).map(|d| (bs, be, d)))
-        .collect()
-}
-
 /// Per word unit (positionally aligned to `text`'s words), its text byte range and reading-axis
 /// fraction window `[lo, hi)` over the strip. The window runs from the unit's first firing to the
-/// next unit's first firing (1.0 for the last). Shared by the bold, decoration, and emphasis-colour
-/// pooling, which only differ in how they reduce the strip over the window. Empty when firings are
+/// next unit's first firing (1.0 for the last). Empty when firings are
 /// absent or don't align 1:1 with the text.
 pub fn firing_unit_windows(
     text: &str,
@@ -751,14 +531,13 @@ pub struct LineMetrics {
     /// Mean ink stroke width (image-space pixels), estimated as `2·area/perimeter`
     /// over the line's ink. On its own it scales with font size; divide by
     /// `x_height` ([`weight_ratio`]) for a size-invariant weight that separates
-    /// bold from regular.
+    /// heavy from regular.
     pub stroke_width: f32,
 }
 
 impl LineMetrics {
     /// Stroke width relative to x-height — a size-invariant font-weight proxy.
-    /// Kept as a `viz_pipeline` diagnostic; bold is now decided by the ink model's
-    /// bold channel, not this ratio.
+    /// Kept as a `viz_pipeline` diagnostic.
     pub fn weight_ratio(&self) -> f32 {
         self.stroke_width / self.x_height.max(1e-3)
     }
@@ -1116,18 +895,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn word_bold_ranges_marks_only_the_bold_word() {
-        // 100×10 strip, fully inked; the left half is bold (255), the right half is not (0).
-        let matte = GrayImage::from_pixel(100, 10, image::Luma([255]));
-        let bold = GrayImage::from_fn(100, 10, |x, _| image::Luma([if x < 50 { 255 } else { 0 }]));
-        let profile = BoldProfile::from_strip(&bold, &matte).expect("profile");
-        // "aa bb": first word fires in the bold half, second word in the plain half.
-        let firings = [('a', 0.1), ('a', 0.2), (' ', 0.45), ('b', 0.6), ('b', 0.7)];
-        let ranges = word_bold_ranges("aa bb", &firings, false, &profile, MODEL_BOLD_THRESHOLD);
-        assert_eq!(ranges, vec![(0, 2)]);
-    }
-
-    #[test]
     fn word_emphasis_colors_flags_only_the_outlier_word() {
         // 100×20 strip, all ink. Red ink only under "bb" (cols 44..72, the [0.45,0.7) span its two
         // firings bracket); black elsewhere, so the line dominant is black and "bb" is the outlier.
@@ -1177,47 +944,6 @@ mod tests {
     }
 
     #[test]
-    fn word_decoration_ranges_classify_underline_under_one_word() {
-        // 100×40 strip. Glyph matte fills the central band (rows 12..28) across the whole width.
-        // An underline band (rows 34..36) sits below the matte, but only under the left word
-        // (x < 50). The right word has no rule ink.
-        let matte = GrayImage::from_fn(100, 40, |_, y| {
-            image::Luma([if (12..28).contains(&y) { 255 } else { 0 }])
-        });
-        let rule = GrayImage::from_fn(100, 40, |x, y| {
-            image::Luma([if x < 50 && (34..36).contains(&y) {
-                255
-            } else {
-                0
-            }])
-        });
-        let profile = RuleProfile::from_strip(&rule, &matte).expect("profile");
-        let firings = [('a', 0.1), ('a', 0.2), (' ', 0.45), ('b', 0.6), ('b', 0.7)];
-        let decs = word_decoration_ranges("aa bb", &firings, false, &profile);
-        assert_eq!(decs, vec![(0, 2, LineDecoration::Underline)]);
-    }
-
-    #[test]
-    fn rule_profile_classifies_by_vertical_position() {
-        // Matte band centred on rows 12..28 (mid ≈ 19.5). Rule ink confined to the bottom rows is
-        // an underline; to the top rows an overline; through the band a strikethrough.
-        let matte = GrayImage::from_fn(60, 40, |_, y| {
-            image::Luma([if (12..28).contains(&y) { 255 } else { 0 }])
-        });
-        let band = |lo: u32, hi: u32| {
-            let rule = GrayImage::from_fn(60, 40, |_, y| {
-                image::Luma([if (lo..hi).contains(&y) { 255 } else { 0 }])
-            });
-            RuleProfile::from_strip(&rule, &matte)
-                .expect("profile")
-                .classify(0.0, 1.0)
-        };
-        assert_eq!(band(36, 38), Some(LineDecoration::Underline));
-        assert_eq!(band(2, 4), Some(LineDecoration::Overline));
-        assert_eq!(band(18, 21), Some(LineDecoration::Strikethrough));
-    }
-
-    #[test]
     fn firing_word_boxes_tile_a_horizontal_line() {
         // Axis-aligned line box: 100 wide, centred at x=50, height 10, baseline at y=20.
         let oriented = translator_core::ocr::OrientedRect {
@@ -1259,18 +985,6 @@ mod tests {
         assert!(firing_word_boxes("a b c", &[], false, &oriented, 0).is_empty());
         let firings = [('a', 0.1), (' ', 0.4), ('b', 0.7)];
         assert!(firing_word_boxes("a b c", &firings, false, &oriented, 0).is_empty());
-    }
-
-    #[test]
-    fn bold_profile_pool_matches_a_direct_mean() {
-        let matte = GrayImage::from_fn(20, 8, |x, _| {
-            image::Luma([if x % 2 == 0 { 255 } else { 0 }])
-        });
-        let bold = GrayImage::from_pixel(20, 8, image::Luma([200]));
-        let profile = BoldProfile::from_strip(&bold, &matte).expect("profile");
-        // Only the 10 even (inked) columns contribute; each is bold 200/255.
-        assert!((profile.pool(0.0, 1.0) - 200.0 / 255.0).abs() < 1e-6);
-        assert_eq!(profile.whole_pooled_bold(), Some(200.0 / 255.0));
     }
 
     /// Paint a matte where each column's ink spans `[centre(x)-half, centre(x)+half]`

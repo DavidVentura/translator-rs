@@ -207,61 +207,31 @@ pub struct DetectedWord {
     pub end_line: bool,
 }
 
-/// The style a [`StyleRange`] applies. Bold is a weight flag; the decoration variants carry
-/// an under/strike/over-line; `Color` is an emphasis foreground override (a word whose ink colour
-/// is an outlier from its line's geometric core). A run can be several at once — those are
-/// overlapping ranges of different kinds, resolved into per-byte [`StyleSpan`] attributes
-/// downstream. Unlike the others, `Color` is semantic (follows the token through translation),
-/// whereas the line's base colour is geometric and assigned at render — see [`StyleSpan`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StyleKind {
-    Bold,
-    Decoration(LineDecoration),
-    Color(u32),
-}
-
-/// A byte range `[start, end)` of text (line, block source, or translated block) carrying one
-/// [`StyleKind`]. Empty list means "no per-word style information"; a single `[0, len)` Bold
-/// means the whole string is bold. Carries per-word weight and decoration through grouping and
-/// translation so the overlay can reproduce mixed-weight/decorated lines, not one flag per block.
+/// A byte range `[start, end)` of text (line, block source, or translated block) drawn in an
+/// emphasis colour: a word whose ink colour is an outlier from its line's geometric core. It is
+/// semantic (follows the token through translation), whereas the line's base colour is geometric
+/// and assigned at render — see [`StyleSpan`]. Empty list means "no per-word style information".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StyleRange {
     pub start: u32,
     pub end: u32,
-    pub kind: StyleKind,
+    pub argb: u32,
 }
 
-/// Sort and coalesce touching/overlapping ranges of the *same* kind into a minimal set. Ranges
-/// of different kinds never merge (a bold range and an underline range stay distinct even when
-/// they cover the same bytes), so overlap between kinds is preserved.
+/// Sort and coalesce touching/overlapping ranges of the *same* colour into a minimal set. Ranges
+/// of different colours never merge.
 pub fn merge_style_ranges(mut ranges: Vec<StyleRange>) -> Vec<StyleRange> {
-    ranges.sort_by(|a, b| {
-        style_kind_key(a.kind)
-            .cmp(&style_kind_key(b.kind))
-            .then(a.start.cmp(&b.start))
-    });
+    ranges.sort_by_key(|r| (r.argb, r.start));
     let mut out: Vec<StyleRange> = Vec::with_capacity(ranges.len());
     for r in ranges {
         match out.last_mut() {
-            Some(last) if last.kind == r.kind && r.start <= last.end => {
+            Some(last) if last.argb == r.argb && r.start <= last.end => {
                 last.end = last.end.max(r.end)
             }
             _ => out.push(r),
         }
     }
     out
-}
-
-/// Sort key grouping equal kinds together (distinct colours stay in distinct groups so they never
-/// coalesce). The tag separates the variants; the payload orders colours among themselves.
-fn style_kind_key(kind: StyleKind) -> (u8, u32) {
-    match kind {
-        StyleKind::Bold => (0, 0),
-        StyleKind::Decoration(LineDecoration::Underline) => (1, 0),
-        StyleKind::Decoration(LineDecoration::Strikethrough) => (2, 0),
-        StyleKind::Decoration(LineDecoration::Overline) => (3, 0),
-        StyleKind::Color(c) => (4, c),
-    }
 }
 
 /// Ink colour measured by the ink model's colour head (FBA-style F/B prediction):
@@ -291,9 +261,8 @@ pub struct TextLine {
     /// for engines that don't expose a tighter metric.
     pub tight_box: OrientedRect,
     pub word_rects: Vec<Rect>,
-    /// Per-word style byte ranges within `text`: bold from ink-bold pooling and decoration from
-    /// the ink rule channel (both paired with the line's CTC firings). Empty = plain text.
-    /// Carried through grouping so the overlay renders mixed-weight/decorated lines.
+    /// Per-word emphasis colours within `text`. Empty = plain text. Carried through grouping so
+    /// the overlay renders them.
     pub style_ranges: Vec<StyleRange>,
     /// Model-predicted ink colour for this line (colour-head ink models only). `None` for
     /// legacy models or too little ink — the overlay then falls back to sampling the colour
@@ -319,19 +288,8 @@ pub struct OverlayLayoutHints {
     pub suggested_font_size_px: f32,
 }
 
-/// A line decoration that runs along the text rather than being part of a glyph: an
-/// under/strike/over-line. Carried per-span (only the hyperlink portion of a line is
-/// underlined, etc.) so the overlay reproduces it on the matching translated run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
-pub enum LineDecoration {
-    Underline,
-    Strikethrough,
-    Overline,
-}
-
-/// A byte range `[start, end)` of `translated_text` (or a source string) with constant style:
-/// weight, decoration, and an optional colour *override*. Spans tile the text — every byte is in
+/// A byte range `[start, end)` of `translated_text` (or a source string) with a constant
+/// optional colour *override*. Spans tile the text — every byte is in
 /// exactly one. `foreground` is `None` when the run takes the line's geometric core colour (the
 /// common image-overlay case — colour there is a per-line geometric property, not a per-token
 /// one); `Some(argb)` is an explicit override, for the PDF's true per-run colours and (later) an
@@ -341,17 +299,13 @@ pub enum LineDecoration {
 pub struct StyleSpan {
     pub start: u32,
     pub end: u32,
-    pub bold: bool,
     pub foreground: Option<u32>,
-    pub decoration: Option<LineDecoration>,
 }
 
-/// Build style spans tiling `[0, text_len)` from per-word [`StyleRange`]s. Bold and decoration
-/// ranges may overlap; the text is split at every range boundary and each resulting tile records
-/// whether a Bold range covers it and which decoration (if any) does. Plain gaps get spans too,
-/// so every byte is covered. Adjacent tiles with identical attributes are coalesced. `foreground`
-/// is `None` — image-overlay colour is the line's geometric core, applied at render; a per-run
-/// colour override is set separately (PDF) or carried later as an emphasis range.
+/// Build style spans tiling `[0, text_len)` from per-word [`StyleRange`]s. The text is split at
+/// every range boundary. Plain gaps get spans too, so every byte is covered. Adjacent tiles with
+/// identical attributes are coalesced. `foreground` is `None` where no range covers the tile —
+/// the line's geometric core colour is applied at render.
 pub fn style_spans_from_styles(text_len: usize, ranges: &[StyleRange]) -> Vec<StyleSpan> {
     let len = text_len as u32;
     if len == 0 {
@@ -369,28 +323,10 @@ pub fn style_spans_from_styles(text_len: usize, ranges: &[StyleRange]) -> Vec<St
     cuts.sort_unstable();
     cuts.dedup();
 
-    let covers = |s: u32, e: u32, kind: StyleKind| {
-        ranges.iter().any(|r| {
-            let (rs, re) = clip(r);
-            r.kind == kind && rs <= s && re >= e && rs < re
-        })
-    };
-    let decoration_at = |s: u32, e: u32| {
-        [
-            LineDecoration::Underline,
-            LineDecoration::Strikethrough,
-            LineDecoration::Overline,
-        ]
-        .into_iter()
-        .find(|&d| covers(s, e, StyleKind::Decoration(d)))
-    };
     let color_at = |s: u32, e: u32| {
         ranges.iter().find_map(|r| {
             let (rs, re) = clip(r);
-            match r.kind {
-                StyleKind::Color(c) if rs <= s && re >= e && rs < re => Some(c),
-                _ => None,
-            }
+            (rs <= s && re >= e && rs < re).then_some(r.argb)
         })
     };
 
@@ -403,55 +339,31 @@ pub fn style_spans_from_styles(text_len: usize, ranges: &[StyleRange]) -> Vec<St
         let span = StyleSpan {
             start: s,
             end: e,
-            bold: covers(s, e, StyleKind::Bold),
             foreground: color_at(s, e),
-            decoration: decoration_at(s, e),
         };
         match spans.last_mut() {
-            Some(last)
-                if last.end == s
-                    && last.bold == span.bold
-                    && last.foreground == span.foreground
-                    && last.decoration == span.decoration =>
-            {
-                last.end = e
-            }
+            Some(last) if last.end == s && last.foreground == span.foreground => last.end = e,
             _ => spans.push(span),
         }
     }
     spans
 }
 
-/// Extract per-attribute [`StyleRange`]s from a span tiling — the inverse of
-/// [`style_spans_from_styles`]. A bold span yields a `Bold` range, a coloured span a `Color`
-/// range, a decorated span a `Decoration` range; `merge_style_ranges` coalesces adjacent equals.
+/// Extract [`StyleRange`]s from a span tiling — the inverse of [`style_spans_from_styles`].
 /// Used to re-remap a block's source styles onto a new translation.
 pub fn style_ranges_from_spans(spans: &[StyleSpan]) -> Vec<StyleRange> {
-    let mut out = Vec::new();
-    for s in spans {
-        if s.bold {
-            out.push(StyleRange {
-                start: s.start,
-                end: s.end,
-                kind: StyleKind::Bold,
-            });
-        }
-        if let Some(argb) = s.foreground {
-            out.push(StyleRange {
-                start: s.start,
-                end: s.end,
-                kind: StyleKind::Color(argb),
-            });
-        }
-        if let Some(dec) = s.decoration {
-            out.push(StyleRange {
-                start: s.start,
-                end: s.end,
-                kind: StyleKind::Decoration(dec),
-            });
-        }
-    }
-    merge_style_ranges(out)
+    merge_style_ranges(
+        spans
+            .iter()
+            .filter_map(|s| {
+                Some(StyleRange {
+                    start: s.start,
+                    end: s.end,
+                    argb: s.foreground?,
+                })
+            })
+            .collect(),
+    )
 }
 
 /// One control point of a line's geometric core colour, at reading-axis fraction `at` in `[0, 1]`.
@@ -528,9 +440,8 @@ pub struct PreparedTextBlock {
     pub bounding_box: Rect,
     pub lines: Vec<PreparedTextLine>,
     pub layout_hints: OverlayLayoutHints,
-    /// Style spans over `translated_text` (weight + colour + decoration per run), tiling the
-    /// text. The renderer splits each line's text on these. Replaces the old `bold_ranges` +
-    /// per-line/block colour fields.
+    /// Style spans over `translated_text` (emphasis colour per run), tiling the text. The
+    /// renderer splits each line's text on these.
     pub style_spans: Vec<StyleSpan>,
     /// The same style, but over `source_text` (the recognised source language). Carried so a
     /// language switch (`retranslate`) can re-remap the styles onto the new translation through a
@@ -735,9 +646,8 @@ pub struct RecognizedTextLine {
     /// a translation source.
     pub source_code: Option<String>,
     /// Per-character CTC firings, in the final text's order. The caller pairs these with the
-    /// ink bold strip to pool bold per word. Only populated for single-chunk, non-RTL lines
-    /// where the firings line up 1:1 with `text`; empty otherwise (the caller then falls back
-    /// to a per-line bold estimate).
+    /// ink strip to find emphasis colours. Only populated for single-chunk, non-RTL lines
+    /// where the firings line up 1:1 with `text`; empty otherwise.
     pub firings: Vec<CharFiring>,
     /// Per-character CTC firings in visual (left-to-right along the strip) order, 1:1 with the
     /// visually-ordered glyphs. Unlike `firings` (logical order, gated out for RTL so the style
@@ -855,7 +765,7 @@ impl TextBlock {
     /// Like [`Self::translation_text`] but also returns the block's style byte ranges, each
     /// line's per-word [`TextLine::style_ranges`] re-based onto the joined string (accounting
     /// for per-line trim, the dropped soft hyphen, and the space/concat separator). Drives
-    /// per-word bold and decoration through translation; empty when no line carried style ranges.
+    /// emphasis colours through translation; empty when no line carried style ranges.
     pub fn translation_text_with_styles(&self) -> (String, Vec<StyleRange>) {
         let mut out = String::new();
         let mut styles: Vec<StyleRange> = Vec::new();
@@ -888,7 +798,7 @@ impl TextBlock {
                     styles.push(StyleRange {
                         start: (base + s - lead) as u32,
                         end: (base + e - lead) as u32,
-                        kind: r.kind,
+                        argb: r.argb,
                     });
                 }
             }
@@ -1214,7 +1124,7 @@ fn merge_two_lines(a: TextLine, b: TextLine) -> TextLine {
     style_ranges.extend(b.style_ranges.iter().map(|r| StyleRange {
         start: r.start + b_offset,
         end: r.end + b_offset,
-        kind: r.kind,
+        argb: r.argb,
     }));
     let new_left = a_left.min(b_left);
     let new_right = a_right.max(b_right);
@@ -2664,10 +2574,9 @@ pub fn build_text_blocks(
 #[cfg(test)]
 mod tests {
     use super::{
-        DetectedWord, LineDecoration, OrientedRect, ParagraphGroupingOptions, Rect, StyleKind,
-        StyleRange, TextBlock, TextLine, build_text_blocks, group_lines_into_paragraphs,
-        group_live_lines_into_blocks, group_vertical_lines_into_paragraphs,
-        style_spans_from_styles,
+        DetectedWord, OrientedRect, ParagraphGroupingOptions, Rect, StyleRange, TextBlock,
+        TextLine, build_text_blocks, group_lines_into_paragraphs, group_live_lines_into_blocks,
+        group_vertical_lines_into_paragraphs, style_spans_from_styles,
     };
 
     #[test]
@@ -3533,56 +3442,59 @@ mod tests {
         );
     }
 
+    const RED: u32 = 0xFFCC2020;
+    const BLUE: u32 = 0xFF2020CC;
+
     #[test]
-    fn style_spans_tile_overlapping_bold_and_underline() {
-        // "ab cd ef" (len 8): bold over [0,5), underline over [3,8). The two ranges overlap on
-        // "cd" (bytes 3..5), which must come out as a single span that is both bold and underlined.
+    fn style_spans_cover_plain_text_between_colours() {
         let ranges = vec![
             StyleRange {
                 start: 0,
-                end: 5,
-                kind: StyleKind::Bold,
+                end: 2,
+                argb: RED,
             },
             StyleRange {
                 start: 3,
-                end: 8,
-                kind: StyleKind::Decoration(LineDecoration::Underline),
+                end: 5,
+                argb: BLUE,
             },
         ];
         let spans = style_spans_from_styles(8, &ranges);
-        let summary: Vec<(u32, u32, bool, Option<LineDecoration>)> = spans
+        let summary: Vec<(u32, u32, Option<u32>)> = spans
             .iter()
-            .map(|s| (s.start, s.end, s.bold, s.decoration))
+            .map(|s| (s.start, s.end, s.foreground))
             .collect();
         assert_eq!(
             summary,
             vec![
-                (0, 3, true, None),
-                (3, 5, true, Some(LineDecoration::Underline)),
-                (5, 8, false, Some(LineDecoration::Underline)),
+                (0, 2, Some(RED)),
+                (2, 3, None),
+                (3, 5, Some(BLUE)),
+                (5, 8, None),
             ]
         );
     }
 
     #[test]
     fn style_spans_coalesce_identical_neighbours() {
-        // Two touching bold ranges tile into one continuous bold span, not two.
         let ranges = vec![
             StyleRange {
                 start: 0,
                 end: 2,
-                kind: StyleKind::Bold,
+                argb: RED,
             },
             StyleRange {
                 start: 2,
                 end: 4,
-                kind: StyleKind::Bold,
+                argb: RED,
             },
         ];
         let spans = style_spans_from_styles(6, &ranges);
-        assert_eq!(spans.len(), 2);
-        assert_eq!((spans[0].start, spans[0].end, spans[0].bold), (0, 4, true));
-        assert_eq!((spans[1].start, spans[1].end, spans[1].bold), (4, 6, false));
+        let summary: Vec<(u32, u32, Option<u32>)> = spans
+            .iter()
+            .map(|s| (s.start, s.end, s.foreground))
+            .collect();
+        assert_eq!(summary, vec![(0, 4, Some(RED)), (4, 6, None)]);
     }
 
     #[test]
@@ -3593,24 +3505,23 @@ mod tests {
             StyleRange {
                 start: 0,
                 end: 5,
-                kind: StyleKind::Bold,
+                argb: RED,
             },
             StyleRange {
-                start: 3,
+                start: 5,
                 end: 8,
-                kind: StyleKind::Color(0xFFCC2020),
+                argb: BLUE,
             },
             StyleRange {
                 start: 10,
                 end: 14,
-                kind: StyleKind::Decoration(LineDecoration::Underline),
+                argb: RED,
             },
         ];
         let spans = style_spans_from_styles(16, &ranges);
-        let mut recovered = super::style_ranges_from_spans(&spans);
-        recovered.sort_by_key(|r| (super::style_kind_key(r.kind), r.start));
-        let mut expected = super::merge_style_ranges(ranges);
-        expected.sort_by_key(|r| (super::style_kind_key(r.kind), r.start));
-        assert_eq!(recovered, expected);
+        assert_eq!(
+            super::style_ranges_from_spans(&spans),
+            super::merge_style_ranges(ranges)
+        );
     }
 }

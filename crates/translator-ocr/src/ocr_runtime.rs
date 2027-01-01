@@ -163,8 +163,7 @@ pub fn translate_image_rgba_ppocr_in_snapshot(
     } else {
         (Vec::new(), None)
     };
-    // The matte (ch0) drives grouping metrics + the overlay union mask; the bold channel
-    // (ch1), pooled per box and thresholded, is the typography weight when present.
+    // The matte (ch0) drives grouping metrics + the overlay union mask.
     let t_clone = std::time::Instant::now();
     let ink_masks: Vec<Option<image::GrayImage>> = ink_strips
         .iter()
@@ -182,95 +181,36 @@ pub fn translate_image_rgba_ppocr_in_snapshot(
         .map(|s| s.as_ref().and_then(|s| s.src_map.clone()))
         .collect();
     let clone_ms = t_clone.elapsed().as_secs_f32() * 1000.0;
-    let t_bold_pool = std::time::Instant::now();
-    let model_bold: Vec<Option<bool>> = ink_strips
-        .iter()
-        .map(|s| {
-            s.as_ref()
-                .and_then(|s| s.pooled_bold())
-                .map(|p| p >= translator_raster::text_metrics::MODEL_BOLD_THRESHOLD)
-        })
-        .collect();
+    let t_color_pool = std::time::Instant::now();
     let model_colors: Vec<Option<translator_core::ocr::InkColor>> = ink_strips
         .iter()
         .map(|s| s.as_ref().and_then(|s| s.pooled_color()))
         .collect();
-    let bold_pool_ms = t_bold_pool.elapsed().as_secs_f32() * 1000.0;
+    let color_pool_ms = t_color_pool.elapsed().as_secs_f32() * 1000.0;
     let t_box_metrics = std::time::Instant::now();
     let text_metrics = box_line_metrics(&det_boxes, &ink_masks);
     let metrics_ms = t_box_metrics.elapsed().as_secs_f32() * 1000.0;
 
-    // Per-word style from the ink channels + the line's CTC firings: bold from the bold channel
-    // (falling back to a whole-line range when the model pooled bold but firings weren't usable —
-    // RTL, multi-chunk), and under/strike/over-line decoration from the rule channel. Bold and
-    // decoration ranges may overlap; they carry distinct `StyleKind`s.
-    let t_bold = std::time::Instant::now();
+    // Emphasis colour: words whose ink colour is an outlier from the line's dominant ink (a red
+    // word in black body). The line's base colour stays geometric (assigned per line at render);
+    // only these overrides cross translation.
+    let t_emphasis = std::time::Instant::now();
     let line_style_ranges: Vec<Vec<translator_core::ocr::StyleRange>> = lines
         .iter()
         .enumerate()
         .map(|(i, line)| {
-            let strip = ink_strips.get(i).and_then(|s| s.as_ref());
+            let (Some(Some(strip)), Some(src)) = (ink_strips.get(i), ink_rgba.as_ref()) else {
+                return Vec::new();
+            };
             let firings: Vec<(char, f32)> = line
                 .firings
                 .iter()
                 .map(|f| (char::from_u32(f.ch).unwrap_or('\u{fffd}'), f.at))
                 .collect();
-            let is_cjk = scripts[i] == PpocrScript::Cj;
-            let mut ranges: Vec<translator_core::ocr::StyleRange> = Vec::new();
-
-            let bold_words = match strip.and_then(|s| s.bold_profile()) {
-                Some(profile) => translator_raster::text_metrics::word_bold_ranges(
-                    &line.text,
-                    &firings,
-                    is_cjk,
-                    &profile,
-                    translator_raster::text_metrics::MODEL_BOLD_THRESHOLD,
-                ),
-                None => Vec::new(),
-            };
-            if !bold_words.is_empty() {
-                ranges.extend(bold_words.into_iter().map(|(start, end)| {
-                    translator_core::ocr::StyleRange {
-                        start,
-                        end,
-                        kind: translator_core::ocr::StyleKind::Bold,
-                    }
-                }));
-            } else if model_bold.get(i).copied().flatten().unwrap_or(false) && !line.text.is_empty()
-            {
-                ranges.push(translator_core::ocr::StyleRange {
-                    start: 0,
-                    end: line.text.len() as u32,
-                    kind: translator_core::ocr::StyleKind::Bold,
-                });
-            }
-
-            if let Some(profile) = strip.and_then(|s| s.rule_profile()) {
-                ranges.extend(
-                    translator_raster::text_metrics::word_decoration_ranges(
-                        &line.text, &firings, is_cjk, &profile,
-                    )
-                    .into_iter()
-                    .map(|(start, end, dec)| {
-                        translator_core::ocr::StyleRange {
-                            start,
-                            end,
-                            kind: translator_core::ocr::StyleKind::Decoration(dec),
-                        }
-                    }),
-                );
-            }
-
-            // Emphasis colour: words whose ink colour is an outlier from the line's dominant ink
-            // (a red word in black body). The line's base colour stays geometric (assigned per
-            // line at render); only these overrides cross translation.
-            if let (Some(strip), Some(src)) = (strip, ink_rgba.as_ref()) {
-                ranges.extend(line_emphasis_colors(strip, src, &line.text, &firings));
-            }
-            ranges
+            line_emphasis_colors(strip, src, &line.text, &firings)
         })
         .collect();
-    let bold_ms = t_bold.elapsed().as_secs_f32() * 1000.0;
+    let emphasis_ms = t_emphasis.elapsed().as_secs_f32() * 1000.0;
 
     // Per-word source boxes from the CTC firings, in recognition order. Built here while the
     // recognized `lines` are still in hand (grouping below consumes them) and the translation
@@ -290,8 +230,8 @@ pub fn translate_image_rgba_ppocr_in_snapshot(
         reading_order,
     );
     log::info!(
-        "ppocr post-ink: clones={clone_ms:.1}ms model_bold={bold_pool_ms:.1}ms \
-         box_metrics={metrics_ms:.1}ms bold_ranges={bold_ms:.1}ms \
+        "ppocr post-ink: clones={clone_ms:.1}ms model_colors={color_pool_ms:.1}ms \
+         box_metrics={metrics_ms:.1}ms emphasis={emphasis_ms:.1}ms \
          source_words={words_ms:.1}ms blocks+grouping={:.1}ms",
         t_blocks.elapsed().as_secs_f32() * 1000.0,
     );
@@ -544,7 +484,7 @@ fn still_ppocr_lines_to_blocks(
         .map(|((((b, line), metrics), style_ranges), ink_color)| {
             // Line orientation is the detection reading frame — its adaptive clamp already
             // keeps a genuine lean and snaps short labels to the frame. The ink matte resolves
-            // typography (x-height, centre, decoration, bold) but no longer re-decides the angle.
+            // typography (x-height, centre) but no longer re-decides the angle.
             let angle = line.oriented_box.angle_radians;
             let oriented_box = line.oriented_box;
 
@@ -1169,7 +1109,7 @@ fn finalize_image_overlay(
 
 type BlockStyles = Vec<translator_core::ocr::StyleRange>;
 
-/// Emphasis colour ranges for one line: a `Color` [`StyleRange`] for each word whose ink colour is
+/// Emphasis colour ranges for one line: a [`StyleRange`] for each word whose ink colour is
 /// an outlier from the line's dominant ink. Colour-head models read the predicted F field
 /// directly (per-word α²-pooled, in strip space — no source mapping needed); legacy models
 /// sample source pixels through `src_map`, so `None` `src_map` yields nothing there.
@@ -1201,40 +1141,33 @@ fn line_emphasis_colors(
     };
     spans
         .into_iter()
-        .map(|(start, end, argb)| translator_core::ocr::StyleRange {
-            start,
-            end,
-            kind: translator_core::ocr::StyleKind::Color(argb),
-        })
+        .map(|(start, end, argb)| translator_core::ocr::StyleRange { start, end, argb })
         .collect()
 }
 
-/// Remap a block's source style ranges onto its translation, one [`StyleKind`] at a time so the
-/// alignment remap's within-call merge never fuses ranges of different kinds (a bold range and an
-/// underline range — or two differently-coloured emphasis runs — over the same translated word
-/// must stay distinct). Iterates the distinct kinds actually present, so open-ended
-/// `Color(u32)` kinds are each remapped on their own.
+/// Remap a block's source style ranges onto its translation, one colour at a time so the
+/// alignment remap's within-call merge never fuses differently-coloured runs.
 fn remap_block_styles(
     src: &[translator_core::ocr::StyleRange],
     twa: &translator_translate::translate::TranslationWithAlignment,
 ) -> BlockStyles {
-    let mut kinds: Vec<translator_core::ocr::StyleKind> = Vec::new();
+    let mut colors: Vec<u32> = Vec::new();
     for r in src {
-        if !kinds.contains(&r.kind) {
-            kinds.push(r.kind);
+        if !colors.contains(&r.argb) {
+            colors.push(r.argb);
         }
     }
     let mut out = BlockStyles::new();
-    for kind in kinds {
+    for argb in colors {
         let ranges: Vec<(u32, u32)> = src
             .iter()
-            .filter(|r| r.kind == kind)
+            .filter(|r| r.argb == argb)
             .map(|r| (r.start, r.end))
             .collect();
         out.extend(
             translator_translate::translate::remap_byte_ranges_through_alignment(&ranges, twa)
                 .into_iter()
-                .map(|(start, end)| translator_core::ocr::StyleRange { start, end, kind }),
+                .map(|(start, end)| translator_core::ocr::StyleRange { start, end, argb }),
         );
     }
     out
@@ -1252,7 +1185,7 @@ fn styles_within(
         .map(|r| translator_core::ocr::StyleRange {
             start: r.start.max(start) - start,
             end: r.end.min(end) - start,
-            kind: r.kind,
+            argb: r.argb,
         })
         .collect()
 }
@@ -1263,7 +1196,7 @@ fn styles_shifted(styles: BlockStyles, offset: usize) -> BlockStyles {
         .map(|r| translator_core::ocr::StyleRange {
             start: r.start + offset as u32,
             end: r.end + offset as u32,
-            kind: r.kind,
+            argb: r.argb,
         })
         .collect()
 }
@@ -1420,7 +1353,7 @@ fn translate_from_sources(
 
 /// Re-translate a cached overlay to a new language in place, re-remapping the styles. Recovers each
 /// block's source-language style ranges from `source_style_spans` (carried for exactly this) and
-/// runs them through a fresh alignment, so emphasis/bold/decoration follow the new translation
+/// runs them through a fresh alignment, so emphasis colours follow the new translation
 /// instead of staying at the previous language's byte offsets.
 pub fn retranslate_overlay(
     engine: &Mutex<TranslationEngine>,

@@ -238,9 +238,6 @@ pub struct BlockSpec {
         translator_render::image_render::GlyphKey,
         translator_render::image_render::GlyphMaskData,
     >,
-    /// Bold byte ranges within `display_text` (per-word weight carried through translation).
-    /// Empty = not bold; `[0, len)` = whole block bold.
-    pub bold_ranges: Vec<translator_core::ocr::StyleRange>,
 }
 
 /// Per-anchor live state. Each acquired anchor (engine
@@ -862,22 +859,12 @@ impl LiveSession {
             } else {
                 String::new()
             };
-            let cached_bold_ranges = if !needs_rec {
-                state
-                    .map
-                    .get(line_id)
-                    .map(|l| l.source_bold_ranges.clone())
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
             out.push(DetectionOutcome {
                 line_id,
                 kind,
                 needs_rec,
                 cached_source_text,
                 cached_source_language,
-                cached_bold_ranges,
             });
         }
         out
@@ -893,13 +880,11 @@ impl LiveSession {
         line_id: SurfaceLineId,
         source_text: &str,
         source_language: &str,
-        bold_ranges: &[translator_core::ocr::StyleRange],
     ) {
         if let Ok(mut states) = self.anchor_states.lock() {
             if let Some(state) = states.get_mut(&anchor_id) {
                 if let Some(line) = state.map.get_mut(line_id) {
                     line.source_text = source_text.to_string();
-                    line.source_bold_ranges = bold_ranges.to_vec();
                     if !source_language.is_empty() {
                         line.source_language = source_language.to_string();
                     }
@@ -945,7 +930,6 @@ impl LiveSession {
         source_text: String,
         translated_text: String,
         language: String,
-        bold_ranges: Vec<translator_core::ocr::StyleRange>,
         font_provider: &dyn translator_render::font_provider::FontProvider,
     ) {
         if strips.is_empty() {
@@ -972,7 +956,6 @@ impl LiveSession {
             content_hash: hash,
             glyph_instances: Vec::new(),
             glyph_masks: HashMap::new(),
-            bold_ranges,
         };
         // Both paths composite glyphs on the GPU from these pre-shaped instances;
         // shape them here (off the present thread, once per content change) so
@@ -1218,13 +1201,13 @@ pub trait LiveRecognizer {
 /// `TranslatorSession::translate_mixed_texts`'s signature. The sim
 /// passes [`NoopTranslator`] (no translation models loaded).
 pub trait LiveTranslator {
-    fn translate_mixed_texts_with_alignment(
+    fn translate_mixed_texts(
         &self,
         inputs: &[String],
         forced_source_code: Option<&str>,
         target_code: &str,
         available_language_codes: &[LanguageCode],
-    ) -> Result<Vec<translator_translate::translate::TranslationWithAlignment>, String>;
+    ) -> Result<Vec<translator_translate::routing::TextTranslation>, String>;
 }
 
 /// The OCR/translation capabilities the live pipeline needs from its host
@@ -1249,22 +1232,19 @@ pub trait LiveOcrHost: LiveRecognizer + LiveTranslator + Send + Sync {
 pub struct NoopTranslator;
 
 impl LiveTranslator for NoopTranslator {
-    fn translate_mixed_texts_with_alignment(
+    fn translate_mixed_texts(
         &self,
         inputs: &[String],
         _forced: Option<&str>,
         _target: &str,
         _available: &[LanguageCode],
-    ) -> Result<Vec<translator_translate::translate::TranslationWithAlignment>, String> {
+    ) -> Result<Vec<translator_translate::routing::TextTranslation>, String> {
         Ok(inputs
             .iter()
-            .map(
-                |s| translator_translate::translate::TranslationWithAlignment {
-                    alignments: translator_translate::translate::identity_char_alignments(s),
-                    source_text: s.clone(),
-                    translated_text: s.clone(),
-                },
-            )
+            .map(|s| translator_translate::routing::TextTranslation {
+                source_text: s.clone(),
+                translated_text: s.clone(),
+            })
             .collect())
     }
 }
@@ -1301,11 +1281,6 @@ pub struct PostDetectInput<'a> {
     /// off the real ink; empty keeps the detection box. Does not touch the
     /// overlay footprint (`SurfaceLine.bbox`), only the merge decision.
     pub line_metrics: &'a [Option<translator_raster::text_metrics::LineMetrics>],
-    /// Per-detection ink bold column profile (indexed parallel to `detections`). Pooled
-    /// per word against each line's CTC firings to recover per-word bold; whole-strip
-    /// pooled for the fallback. `None` per box when the model has no bold channel; empty
-    /// falls back to not-bold.
-    pub bold_profiles: &'a [Option<translator_raster::text_metrics::BoldProfile>],
     /// Translate-block batch size. Production uses 4; sim may pick a
     /// smaller value to keep per-frame work bounded.
     pub rec_batch_size: usize,
@@ -1444,9 +1419,6 @@ impl LiveSession {
             line_id: SurfaceLineId,
             source_text: String,
             source_code: String,
-            /// Per-word bold ranges over `source_text` (trimmed), pooled from this run's ink
-            /// bold profile + the line's CTC firings, or restored from the rec cache.
-            bold_ranges: Vec<translator_core::ocr::StyleRange>,
             rec_attempted: bool,
         }
         let mut entries: Vec<Entry> = input
@@ -1461,7 +1433,6 @@ impl LiveSession {
                     line_id: outcome.line_id,
                     source_text: String::new(),
                     source_code: input.from_lang.to_string(),
-                    bold_ranges: Vec::new(),
                     rec_attempted: false,
                 };
                 if !outcome.needs_rec && !outcome.cached_source_text.is_empty() {
@@ -1471,7 +1442,6 @@ impl LiveSession {
                     } else {
                         outcome.cached_source_language.clone()
                     };
-                    e.bold_ranges = outcome.cached_bold_ranges.clone();
                     e.rec_attempted = true;
                 }
                 e
@@ -1634,7 +1604,6 @@ impl LiveSession {
                 String::new(),
                 String::new(),
                 input.to_lang.to_string(),
-                Vec::new(),
                 input.font_provider,
             );
         }
@@ -1737,11 +1706,6 @@ impl LiveSession {
                         entries[idx].source_code = code.clone();
                     }
                 }
-                entries[idx].bold_ranges = entry_bold_ranges(
-                    &entries[idx].source_text,
-                    line,
-                    input.bold_profiles.get(idx),
-                );
                 let bi = block_of_entry[idx];
                 if block_rec_remaining[bi] > 0 {
                     block_rec_remaining[bi] -= 1;
@@ -1751,7 +1715,6 @@ impl LiveSession {
                     entries[idx].line_id,
                     &entries[idx].source_text,
                     &entries[idx].source_code,
-                    &entries[idx].bold_ranges,
                 );
             }
 
@@ -1770,71 +1733,43 @@ impl LiveSession {
                 .collect();
 
             if !ready_blocks.is_empty() {
-                // Per ready block: the joined source text and the per-word bold ranges
-                // re-based onto it. Both walk the block's strips in the same order with the
-                // same non-empty filter and `\n` separator, so the bold offsets line up with
-                // the text the translator sees.
-                let block_built: Vec<(String, Vec<translator_core::ocr::StyleRange>)> =
-                    ready_blocks
-                        .iter()
-                        .map(|&bi| {
-                            let mut text = String::new();
-                            let mut bold: Vec<translator_core::ocr::StyleRange> = Vec::new();
-                            for &i in &block_strip_indices[bi] {
-                                let s = entries[i].source_text.as_str();
-                                if s.is_empty() {
-                                    continue;
-                                }
-                                if !text.is_empty() {
-                                    text.push('\n');
-                                }
-                                let base = text.len() as u32;
-                                text.push_str(s);
-                                for r in &entries[i].bold_ranges {
-                                    bold.push(translator_core::ocr::StyleRange {
-                                        start: base + r.start,
-                                        end: base + r.end,
-                                        kind: r.kind,
-                                    });
-                                }
-                            }
-                            (text, translator_core::ocr::merge_style_ranges(bold))
-                        })
-                        .collect();
-                let kept: Vec<(usize, String, Vec<translator_core::ocr::StyleRange>)> =
-                    ready_blocks
-                        .drain(..)
-                        .zip(block_built)
-                        .filter(|(_, (s, _))| !s.trim().is_empty())
-                        .map(|(bi, (s, b))| (bi, s, b))
-                        .collect();
+                let kept: Vec<(usize, String)> = ready_blocks
+                    .drain(..)
+                    .map(|bi| {
+                        let text = block_strip_indices[bi]
+                            .iter()
+                            .map(|&i| entries[i].source_text.as_str())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        (bi, text)
+                    })
+                    .filter(|(_, text)| !text.trim().is_empty())
+                    .collect();
                 if !kept.is_empty() {
-                    let inputs: Vec<String> = kept.iter().map(|(_, s, _)| s.clone()).collect();
+                    let inputs: Vec<String> = kept.iter().map(|(_, s)| s.clone()).collect();
                     let forced = if input.is_auto_source {
                         None
                     } else {
                         Some(input.from_lang)
                     };
-                    let result = translator.translate_mixed_texts_with_alignment(
+                    let result = translator.translate_mixed_texts(
                         &inputs,
                         forced,
                         input.to_lang,
                         input.available_codes,
                     );
-                    let by_src: std::collections::HashMap<
-                        String,
-                        translator_translate::translate::TranslationWithAlignment,
-                    > = match result {
+                    let by_src: std::collections::HashMap<String, String> = match result {
                         Ok(translations) => translations
                             .into_iter()
-                            .map(|t| (t.source_text.clone(), t))
+                            .map(|t| (t.source_text, t.translated_text))
                             .collect(),
                         Err(e) => {
                             log::warn!("[post_detect] translate batch failed: {e}");
                             std::collections::HashMap::new()
                         }
                     };
-                    for (bi, src, src_bold) in kept {
+                    for (bi, src) in kept {
                         if cancel() {
                             return PostDetectOutcome {
                                 anchor_id: input.anchor_id,
@@ -1848,12 +1783,11 @@ impl LiveSession {
                         // handled so it isn't retried each batch, and drop it so its
                         // placeholder bg is removed below — the sharp original beneath beats
                         // an opaque, text-less box pinned over it.
-                        let Some(twa) = by_src.get(&src) else {
+                        let Some(translated) = by_src.get(&src).cloned() else {
                             block_translated[bi] = true;
                             block_dropped[bi] = true;
                             continue;
                         };
-                        let translated = twa.translated_text.clone();
                         if translated.trim().is_empty() {
                             block_translated[bi] = true;
                             block_dropped[bi] = true;
@@ -1895,23 +1829,6 @@ impl LiveSession {
                                 .collect()
                         };
                         let kept_mats = pick_matted_for_block(input.matted_strips, &kept_indices);
-                        // Per-word bold projected from the source onto the translation via the
-                        // model's token alignments (identity for passthrough), mirroring the
-                        // still path.
-                        let src_ranges: Vec<(u32, u32)> =
-                            src_bold.iter().map(|r| (r.start, r.end)).collect();
-                        let block_bold_ranges: Vec<translator_core::ocr::StyleRange> =
-                            translator_translate::translate::remap_byte_ranges_through_alignment(
-                                &src_ranges,
-                                twa,
-                            )
-                            .into_iter()
-                            .map(|(start, end)| translator_core::ocr::StyleRange {
-                                start,
-                                end,
-                                kind: translator_core::ocr::StyleKind::Bold,
-                            })
-                            .collect();
                         self.ingest_translation(input.anchor_id, &line_ids, &translated);
                         self.upsert_block(
                             input.anchor_id,
@@ -1921,7 +1838,6 @@ impl LiveSession {
                             src,
                             translated,
                             input.to_lang.to_string(),
-                            block_bold_ranges,
                             input.font_provider,
                         );
                         block_translated[bi] = true;
@@ -2021,57 +1937,6 @@ impl LiveSession {
             surviving_block_ids,
             canceled: false,
         }
-    }
-}
-
-/// Per-word bold ranges over `source_text` (the trimmed recognized line), pooling this run's
-/// ink bold `profile` against the line's CTC firings. Falls back to a whole-line range when
-/// the firings aren't usable but the whole strip pooled bold, and to nothing without a profile.
-/// Mirrors the still path's `line_bold_ranges`.
-fn entry_bold_ranges(
-    source_text: &str,
-    line: &RecognizedTextLine,
-    profile: Option<&Option<translator_raster::text_metrics::BoldProfile>>,
-) -> Vec<translator_core::ocr::StyleRange> {
-    let Some(profile) = profile.and_then(|p| p.as_ref()) else {
-        return Vec::new();
-    };
-    if source_text.is_empty() {
-        return Vec::new();
-    }
-    let firings: Vec<(char, f32)> = line
-        .firings
-        .iter()
-        .map(|f| (char::from_u32(f.ch).unwrap_or('\u{fffd}'), f.at))
-        .collect();
-    let word_ranges = translator_raster::text_metrics::word_bold_ranges(
-        source_text,
-        &firings,
-        translator_core::ocr::is_cjk_text(source_text),
-        profile,
-        translator_raster::text_metrics::MODEL_BOLD_THRESHOLD,
-    );
-    if !word_ranges.is_empty() {
-        return word_ranges
-            .into_iter()
-            .map(|(start, end)| translator_core::ocr::StyleRange {
-                start,
-                end,
-                kind: translator_core::ocr::StyleKind::Bold,
-            })
-            .collect();
-    }
-    let whole_bold = profile
-        .whole_pooled_bold()
-        .is_some_and(|p| p >= translator_raster::text_metrics::MODEL_BOLD_THRESHOLD);
-    if whole_bold {
-        vec![translator_core::ocr::StyleRange {
-            start: 0,
-            end: source_text.len() as u32,
-            kind: translator_core::ocr::StyleKind::Bold,
-        }]
-    } else {
-        Vec::new()
     }
 }
 
@@ -2215,9 +2080,6 @@ pub struct DetectionOutcome {
     /// Cached source language from a prior rec, when `!needs_rec`.
     /// Empty otherwise.
     pub cached_source_language: String,
-    /// Cached per-word bold ranges over `cached_source_text`, when `!needs_rec`. Empty
-    /// otherwise.
-    pub cached_bold_ranges: Vec<translator_core::ocr::StyleRange>,
 }
 
 impl DetectionOutcome {
@@ -2228,7 +2090,6 @@ impl DetectionOutcome {
             needs_rec: true,
             cached_source_text: String::new(),
             cached_source_language: String::new(),
-            cached_bold_ranges: Vec::new(),
         }
     }
 }
@@ -2790,10 +2651,7 @@ fn build_block_text_block(
             layout_mode: OverlayLayoutMode::PerLine,
             suggested_font_size_px: suggested_font_px,
         },
-        style_spans: translator_core::ocr::style_spans_from_styles(
-            spec.display_text.len(),
-            &spec.bold_ranges,
-        ),
+        style_spans: translator_core::ocr::style_spans_from_styles(spec.display_text.len(), &[]),
         source_style_spans: Vec::new(),
     })
 }

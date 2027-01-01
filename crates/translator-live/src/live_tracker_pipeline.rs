@@ -555,10 +555,6 @@ pub struct LiveTrackerPipeline {
     /// line's grouping box. Lives alongside `matted_strips` because both are
     /// produced from the same per-frame ink mattes.
     line_metrics: Mutex<HashMap<u64, Vec<Option<translator_raster::text_metrics::LineMetrics>>>>,
-    /// Per-anchor per-box ink bold column profiles, indexed parallel to the anchor's
-    /// detections. Pooled per word against CTC firings in `run_post_detect`. `None` per box
-    /// when the model has no bold channel; populated alongside `line_metrics`.
-    bold_profiles: Mutex<HashMap<u64, Vec<Option<translator_raster::text_metrics::BoldProfile>>>>,
     generation: AtomicU64,
     config: Mutex<PipelineConfig>,
     host: Arc<dyn LiveOcrHost>,
@@ -595,7 +591,6 @@ impl LiveTrackerPipeline {
             pending_compose: Mutex::new(None),
             matted_strips: Mutex::new(HashMap::new()),
             line_metrics: Mutex::new(HashMap::new()),
-            bold_profiles: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
             config: Mutex::new(PipelineConfig::default()),
             host,
@@ -1531,7 +1526,7 @@ impl LiveTrackerPipeline {
         detected: &[DetectedTextBox],
     ) -> Result<(), &'static str> {
         // Same resolved quadrant the recognizer used, so the ink strip's contour dewarp
-        // matches the rec strip and the bold channel lines up with the CTC firings.
+        // matches the rec strip.
         let canonical_quadrant = self
             .engine
             .lock()
@@ -1557,14 +1552,6 @@ impl LiveTrackerPipeline {
                     )
                 })
                 .unwrap_or_default();
-            // Bold column profile per box from the model's ch1, parallel to `detected`;
-            // pooled per word against CTC firings at rec time. `None` per box when the model
-            // has no bold channel.
-            let bold_profiles: Vec<Option<translator_raster::text_metrics::BoldProfile>> =
-                ink_strips
-                    .iter()
-                    .map(|s| s.as_ref().and_then(|s| s.bold_profile()))
-                    .collect();
             let ink_masks: Vec<Option<image::GrayImage>> = ink_strips
                 .iter()
                 .map(|s| s.as_ref().map(|s| s.matte.clone()))
@@ -1590,9 +1577,6 @@ impl LiveTrackerPipeline {
                 .collect();
             if let Ok(mut store) = self.line_metrics.lock() {
                 store.insert(anchor_id, metrics);
-            }
-            if let Ok(mut store) = self.bold_profiles.lock() {
-                store.insert(anchor_id, bold_profiles);
             }
             let model_colors: Vec<Option<translator_core::ocr::InkColor>> = ink_strips
                 .iter()
@@ -1652,11 +1636,6 @@ impl LiveTrackerPipeline {
                 Ok(g) => g.get(&anchor_id).cloned().unwrap_or_default(),
                 Err(_) => Vec::new(),
             };
-        let bold_profiles: Vec<Option<translator_raster::text_metrics::BoldProfile>> =
-            match self.bold_profiles.lock() {
-                Ok(g) => g.get(&anchor_id).cloned().unwrap_or_default(),
-                Err(_) => Vec::new(),
-            };
         let canonical_quadrant = self
             .engine
             .lock()
@@ -1678,7 +1657,6 @@ impl LiveTrackerPipeline {
             canonical_quadrant,
             &matted_strips,
             &line_metrics,
-            &bold_profiles,
             &cancel,
         )
     }
@@ -1867,7 +1845,6 @@ impl LiveTrackerPipeline {
                 font_provider: &*self.font_provider,
                 matted_strips: &[],
                 line_metrics: &[],
-                bold_profiles: &[],
                 rec_batch_size: cfg.rec_batch_size,
                 canonical_quadrant,
             },
@@ -2075,7 +2052,6 @@ pub(crate) fn acquire_rec_translate(
     canonical_quadrant: Option<Quadrant>,
     matted_strips: &[Option<MattedStrip>],
     line_metrics: &[Option<translator_raster::text_metrics::LineMetrics>],
-    bold_profiles: &[Option<translator_raster::text_metrics::BoldProfile>],
     cancel: &dyn Fn() -> bool,
 ) -> Result<PostDetectOutcome, &'static str> {
     let available_codes: Vec<LanguageCode> = host.available_language_codes();
@@ -2099,7 +2075,6 @@ pub(crate) fn acquire_rec_translate(
             font_provider,
             matted_strips,
             line_metrics,
-            bold_profiles,
             rec_batch_size,
             canonical_quadrant,
         },
@@ -2192,14 +2167,13 @@ mod tests {
         }
     }
     impl crate::live_session::LiveTranslator for MockHost {
-        fn translate_mixed_texts_with_alignment(
+        fn translate_mixed_texts(
             &self,
             _inputs: &[String],
             _forced_source_code: Option<&str>,
             _target_code: &str,
             _available_language_codes: &[LanguageCode],
-        ) -> Result<Vec<translator_translate::translate::TranslationWithAlignment>, String>
-        {
+        ) -> Result<Vec<translator_translate::routing::TextTranslation>, String> {
             Ok(Vec::new())
         }
     }

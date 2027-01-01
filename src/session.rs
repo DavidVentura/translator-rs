@@ -404,25 +404,6 @@ impl TranslatorSession {
         )
     }
 
-    #[cfg(feature = "planar-tracker")]
-    pub(crate) fn translate_mixed_texts_with_alignment(
-        &self,
-        inputs: &[String],
-        forced_source_code: Option<&str>,
-        target_code: &str,
-        available_language_codes: &[LanguageCode],
-    ) -> Result<Vec<crate::translate::TranslationWithAlignment>, TranslatorError> {
-        let _priority = BackgroundPriority::enter();
-        let snap = self.snapshot();
-        let mut engine = self.engine().lock().expect("engine lock poisoned");
-        Translator::new(&mut engine, &snap).translate_mixed_texts_with_alignment(
-            inputs,
-            forced_source_code.map(LanguageCode::from).as_ref(),
-            &LanguageCode::from(target_code),
-            available_language_codes,
-        )
-    }
-
     /// Cancellable, progress-reporting alignment translation for documents.
     pub(crate) fn translate_texts_with_alignment_ctx(
         &self,
@@ -1093,19 +1074,20 @@ impl translator_live::live_session::LiveRecognizer for TranslatorSession {
 
 #[cfg(feature = "planar-tracker")]
 impl translator_live::live_session::LiveTranslator for TranslatorSession {
-    fn translate_mixed_texts_with_alignment(
+    fn translate_mixed_texts(
         &self,
         inputs: &[String],
         forced_source_code: Option<&str>,
         target_code: &str,
         available_language_codes: &[LanguageCode],
-    ) -> Result<Vec<crate::translate::TranslationWithAlignment>, String> {
-        self.translate_mixed_texts_with_alignment(
+    ) -> Result<Vec<translator_translate::routing::TextTranslation>, String> {
+        self.translate_mixed_texts(
             inputs,
             forced_source_code,
             target_code,
             available_language_codes,
         )
+        .map(|result| result.translations)
         .map_err(|e| format!("{e:?}"))
     }
 }
