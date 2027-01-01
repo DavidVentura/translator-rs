@@ -621,6 +621,7 @@ pub fn recognizers_for_class(class: PpocrScriptClass) -> &'static [PpocrScript] 
         PpocrScriptClass::Ethiopic => &[PpocrScript::Amharic],
         PpocrScriptClass::Khmer | PpocrScriptClass::Lao => &[PpocrScript::KhmerLao],
         PpocrScriptClass::Myanmar => &[PpocrScript::Burmese],
+        PpocrScriptClass::Vietnamese => &[PpocrScript::Vietnamese, PpocrScript::Latin],
     }
 }
 
@@ -1494,6 +1495,24 @@ mod tests {
                 cyrillic,
                 cyrillic,
                 cyrillic
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_words_on_a_vietnamese_sign_go_with_the_rest_of_it() {
+        use PpocrScriptClass::{Latin, Vietnamese};
+        let routed = route(&[
+            &[(Vietnamese, 0.9)],
+            &[(Latin, 0.7), (Vietnamese, 0.3)],
+            &[(Latin, 0.9), (Vietnamese, 0.1)],
+        ]);
+        assert_eq!(
+            routed,
+            [
+                PpocrScript::Vietnamese,
+                PpocrScript::Vietnamese,
+                PpocrScript::Latin
             ]
         );
     }

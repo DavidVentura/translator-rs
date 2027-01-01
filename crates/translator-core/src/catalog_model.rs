@@ -372,6 +372,8 @@ pub enum PpocrScript {
     Ta,
     Te,
     Th,
+    /// Latin letters with the marks that the Latin recognizers cannot write.
+    Vietnamese,
 }
 
 impl PpocrScript {
@@ -396,6 +398,7 @@ impl PpocrScript {
             PpocrScript::Ta => "ta",
             PpocrScript::Te => "te",
             PpocrScript::Th => "th",
+            PpocrScript::Vietnamese => "vietnamese",
         }
     }
 
@@ -420,6 +423,7 @@ impl PpocrScript {
             "ta" => Some(PpocrScript::Ta),
             "te" => Some(PpocrScript::Te),
             "th" => Some(PpocrScript::Th),
+            "vietnamese" => Some(PpocrScript::Vietnamese),
             _ => None,
         }
     }

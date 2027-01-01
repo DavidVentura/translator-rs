@@ -36,6 +36,7 @@ fn script_from_slug(s: &str) -> Option<PpocrScript> {
         "indic2" => PpocrScript::Indic2,
         "khmer_lao" => PpocrScript::KhmerLao,
         "latin" => PpocrScript::Latin,
+        "vietnamese" => PpocrScript::Vietnamese,
         "arabic" => PpocrScript::Arabic,
         "cyrillic" => PpocrScript::Cyrillic,
         "devanagari" => PpocrScript::Devanagari,

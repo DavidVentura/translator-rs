@@ -186,6 +186,7 @@ pub enum PpocrScriptClass {
     Odia,
     Sinhala,
     Thai,
+    Vietnamese,
 }
 
 impl PpocrScriptClass {
@@ -217,6 +218,7 @@ impl PpocrScriptClass {
             PpocrScriptClass::Odia => "odia",
             PpocrScriptClass::Sinhala => "sinhala",
             PpocrScriptClass::Thai => "thai",
+            PpocrScriptClass::Vietnamese => "vietnamese",
         }
     }
 }

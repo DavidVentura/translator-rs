@@ -33,7 +33,9 @@ _URL = re.compile(r"\[?https?://[^\s\]]*([^\]\n]*)\]?")
 def fetch(url: str, path: str) -> None:
     if not os.path.exists(path):
         print(f"downloading {url}", flush=True)
-        with urllib.request.urlopen(url, timeout=60) as src, open(path + ".part", "wb") as dst:
+        # Wikimedia refuses Python's default agent.
+        request = urllib.request.Request(url, headers={"User-Agent": "rec-corpus/1.0"})
+        with urllib.request.urlopen(request, timeout=60) as src, open(path + ".part", "wb") as dst:
             while chunk := src.read(1 << 20):
                 dst.write(chunk)
         os.rename(path + ".part", path)

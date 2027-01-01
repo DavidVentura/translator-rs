@@ -49,7 +49,7 @@ _UNICODE = {
 }
 # A line with any of these is Vietnamese. Without one it is Latin, whatever its language: short
 # Vietnamese words look like any others.
-VIETNAMESE = re.compile("[\u1ea0-\u1ef9\u01a0\u01a1\u01af\u01b0]")
+VIETNAMESE = re.compile("[\u1ea0-\u1ef9\u01a0\u01a1\u01af\u01b0\u0128\u0129\u0168\u0169]")
 ALPHABET = {"vietnamese": "latin"}
 # Scripts met on the same signs.
 TOGETHER = (

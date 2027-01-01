@@ -37,11 +37,28 @@ impl LineScripts {
         &self.0
     }
 
+    /// The script of most of the line. Vietnamese is written in Latin letters, so a line torn
+    /// between the two is surely in one of them.
     pub fn confident(&self) -> Option<PpocrScriptPrediction> {
-        self.0
-            .first()
-            .filter(|top| top.score >= CONFIDENT_SHARE)
-            .copied()
+        let latin_letters = |class| {
+            matches!(
+                class,
+                PpocrScriptClass::Latin | PpocrScriptClass::Vietnamese
+            )
+        };
+        let top = self.0.first()?;
+        let score = self
+            .0
+            .iter()
+            .filter(|part| {
+                part.class == top.class || (latin_letters(part.class) && latin_letters(top.class))
+            })
+            .map(|part| part.score)
+            .sum();
+        (score >= CONFIDENT_SHARE).then_some(PpocrScriptPrediction {
+            class: top.class,
+            score,
+        })
     }
 }
 
@@ -56,7 +73,7 @@ enum SliceLabel {
 }
 
 /// The model's output order, which is `scripts.py`'s.
-const LABELS: [SliceLabel; 27] = {
+const LABELS: [SliceLabel; 28] = {
     use PpocrScriptClass::*;
     use SliceLabel::Script;
     [
@@ -84,6 +101,7 @@ const LABELS: [SliceLabel; 27] = {
         Script(Ethiopic),
         Script(ChineseOrJapanese),
         Script(Korean),
+        Script(Vietnamese),
         SliceLabel::Shared,
         SliceLabel::Other,
         SliceLabel::Blank,
@@ -237,6 +255,15 @@ mod tests {
         let candidate = line_scripts(&line, 4).confident().expect("a script");
         assert_eq!(candidate.class, PpocrScriptClass::Thai);
         assert!((candidate.score - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn line_torn_between_latin_and_vietnamese_is_sure() {
+        use PpocrScriptClass::{Cyrillic, Latin, Vietnamese};
+        let top = |shares| LineScripts::new(shares).confident().map(|top| top.class);
+        assert_eq!(top(&[(Vietnamese, 0.5), (Latin, 0.4)]), Some(Vietnamese));
+        assert_eq!(top(&[(Latin, 0.5), (Vietnamese, 0.4)]), Some(Latin));
+        assert_eq!(top(&[(Cyrillic, 0.5), (Latin, 0.4)]), None);
     }
 
     #[test]

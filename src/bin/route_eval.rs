@@ -60,6 +60,7 @@ const RECOGNIZER_SCRIPTS: &[PpocrScript] = &[
     PpocrScript::Ta,
     PpocrScript::Te,
     PpocrScript::Th,
+    PpocrScript::Vietnamese,
 ];
 
 /// The Unicode scripts a recognizer exists to read, beyond Latin.
@@ -87,7 +88,7 @@ fn reads(recognizer: PpocrScript, script: Script) -> bool {
         PpocrScript::Indic2 => {
             matches!(script, Script::Gurmukhi | Script::Oriya | Script::Sinhala)
         }
-        PpocrScript::Latin => false,
+        PpocrScript::Latin | PpocrScript::Vietnamese => false,
     }
 }
 

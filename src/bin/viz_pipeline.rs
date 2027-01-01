@@ -235,6 +235,7 @@ fn script_from_slug(slug: &str) -> Option<PpocrScript> {
         "khmer_lao" => PpocrScript::KhmerLao,
         "korean" => PpocrScript::Korean,
         "latin" => PpocrScript::Latin,
+        "vietnamese" => PpocrScript::Vietnamese,
         "ta" => PpocrScript::Ta,
         "te" => PpocrScript::Te,
         "th" => PpocrScript::Th,
