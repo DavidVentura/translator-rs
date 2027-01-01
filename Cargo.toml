@@ -226,8 +226,6 @@ name = "planar_engine_lifecycle"
 path = "tests/planar_engine_lifecycle.rs"
 required-features = ["planar-tracker"]
 
-[patch."https://github.com/DavidVentura/piper-rs"]
-piper-rs = { path = "../piper-rs" }
 
 # [patch."https://github.com/DavidVentura/mupdf-rs"]
 # mupdf-rs = { path = "../mupdf-rs" }

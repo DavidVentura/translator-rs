@@ -702,6 +702,7 @@ dependencies = [
 [[package]]
 name = "espeak-rs"
 version = "0.1.9"
+source = "git+https://github.com/DavidVentura/piper-rs#14a368df80f42619b4d7028f927b9773357daac5"
 dependencies = [
  "espeak-rs-sys",
 ]
@@ -709,6 +710,7 @@ dependencies = [
 [[package]]
 name = "espeak-rs-sys"
 version = "0.1.9"
+source = "git+https://github.com/DavidVentura/piper-rs#14a368df80f42619b4d7028f927b9773357daac5"
 dependencies = [
  "bindgen 0.69.5",
  "cmake",
@@ -1757,6 +1759,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
 
 [[package]]
+name = "memmap2"
+version = "0.9.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "memoffset"
 version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1827,15 +1838,6 @@ dependencies = [
 name = "mnn-convert"
 version = "0.1.0"
 source = "git+https://github.com/DavidVentura/mnn-rs#4845d2b28bbfbf805c7da0bf1350ac8233057777"
-
-[[package]]
-name = "mnn-rs"
-version = "0.1.0"
-dependencies = [
- "arm-simd",
- "fearless_simd",
- "libc",
-]
 
 [[package]]
 name = "mnn-rs"
@@ -2294,12 +2296,13 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 [[package]]
 name = "piper-rs"
 version = "0.1.9"
+source = "git+https://github.com/DavidVentura/piper-rs#14a368df80f42619b4d7028f927b9773357daac5"
 dependencies = [
  "espeak-rs",
  "fst",
  "half",
  "log",
- "mnn-rs 0.1.0 (git+https://github.com/DavidVentura/mnn-rs)",
+ "mnn-rs",
  "mucab",
  "ndarray",
  "ndarray-npy",
@@ -2975,9 +2978,11 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 [[package]]
 name = "slimt-sys"
 version = "0.1.0"
-source = "git+https://github.com/DavidVentura/slimt-sys#22f29e632f1b84c891ae5358d77a3f1bdb982a7f"
+source = "git+https://github.com/DavidVentura/slimt-sys#1a52acd4dae403f88c712642db006749480e3ef8"
 dependencies = [
- "cmake",
+ "arm-simd",
+ "fearless_simd",
+ "memmap2",
 ]
 
 [[package]]
@@ -3354,7 +3359,7 @@ name = "translator-align"
 version = "0.1.0"
 dependencies = [
  "log",
- "mnn-rs 0.1.0",
+ "mnn-rs",
  "translator-core",
  "uniffi",
 ]
@@ -3444,7 +3449,7 @@ dependencies = [
  "image",
  "imageproc",
  "log",
- "mnn-rs 0.1.0",
+ "mnn-rs",
  "rayon",
  "translator-core",
  "translator-raster",

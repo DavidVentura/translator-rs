@@ -12,7 +12,7 @@ path = "src/lib.rs"
 translator-core = { path = "../translator-core" }
 translator-raster = { path = "../translator-raster" }
 translator-translate = { path = "../translator-translate" }
-mnn-rs = { path = "../../../mnn-rs" }
+mnn-rs = { git = "https://github.com/DavidVentura/mnn-rs" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 imageproc = { version = "0.25", default-features = false }
 rayon = "1"
