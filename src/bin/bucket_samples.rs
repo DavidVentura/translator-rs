@@ -82,9 +82,12 @@ struct BatchTotals {
 // Samples render several packs at once, so each model gets a few threads
 // rather than the whole machine.
 fn sample_inference(threads: usize) -> piper_rs::InferenceConfig {
-    piper_rs::InferenceConfig::new(
-        std::num::NonZeroUsize::new(threads).expect("non-zero thread count"),
-    )
+    piper_rs::InferenceConfig {
+        precision: piper_rs::Precision::Half,
+        ..piper_rs::InferenceConfig::new(
+            std::num::NonZeroUsize::new(threads).expect("non-zero thread count"),
+        )
+    }
 }
 
 fn main() {
@@ -845,7 +848,10 @@ fn synthesize_kokoro_mnn(
         &model_path,
         &voices_path,
         language,
-        &sample_inference(4).with_memory(piper_rs::MemoryMode::Low),
+        &piper_rs::InferenceConfig {
+            memory: piper_rs::Memory::Small,
+            ..sample_inference(4)
+        },
     )
     .map_err(|err| format!("Failed to load Kokoro model `{pack_key}`: {err}"))?;
 

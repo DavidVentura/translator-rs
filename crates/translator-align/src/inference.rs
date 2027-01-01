@@ -1,7 +1,7 @@
 use std::num::NonZeroUsize;
 use std::path::Path;
 
-use mnn_sys::{InferenceConfig, MemoryMode, ModuleEngine, PowerMode, PrecisionMode};
+use mnn_rs::engine::{Config, Cores, Engine, Memory, Precision};
 
 use translator_core::api::{TranslatorError, TranslatorErrorKind};
 
@@ -12,20 +12,16 @@ pub(crate) const HAS_OBJ_OUTPUT_NAME: &str = "has_obj";
 pub(crate) fn load_doc_align_engine(
     model_path: &Path,
     inference_threads: NonZeroUsize,
-) -> Result<ModuleEngine, TranslatorError> {
-    // High precision (fp32) + High memory: corner regression is sensitive, so keep the
-    // accurate conv paths rather than the fp16 / int8-GEMM modes the OCR models use.
-    let config = InferenceConfig::new(inference_threads)
-        .with_power(PowerMode::High)
-        .with_precision(PrecisionMode::High)
-        .with_memory(MemoryMode::High);
-    ModuleEngine::from_file(
-        model_path,
-        &[MODEL_INPUT_NAME],
-        &[POINTS_OUTPUT_NAME, HAS_OBJ_OUTPUT_NAME],
-        config,
-    )
-    .map_err(|error| {
+) -> Result<Engine, TranslatorError> {
+    // Corner regression is sensitive, so keep 32-bit floats and expanded weights rather than
+    // the 16-bit and 8-bit modes the OCR models use.
+    let config = Config {
+        threads: inference_threads,
+        cores: Cores::Fastest,
+        precision: Precision::Full,
+        memory: Memory::Large,
+    };
+    Engine::from_file(model_path, config).map_err(|error| {
         TranslatorError::new(
             TranslatorErrorKind::Internal,
             format!(

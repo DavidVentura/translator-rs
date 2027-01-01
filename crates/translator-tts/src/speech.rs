@@ -4,11 +4,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::urls_and_hashtags::strip_urls_and_hashtags;
-use mnn_sys::{InferenceConfig, MemoryMode, PowerMode};
 use piper_rs::{
-    BoundaryAfter, CoquiVitsModel, CotoviaVitsModel, Espeak, GlowTtsHifiganModel, KokoroLanguage,
-    KokoroMnnModel, MmsModel, PhonemeChunk as PiperPhonemeChunk, PiperModel, SherpaVitsModel,
-    SileroModel,
+    BoundaryAfter, CoquiVitsModel, Cores, CotoviaVitsModel, Espeak, GlowTtsHifiganModel,
+    InferenceConfig, KokoroLanguage, KokoroMnnModel, Memory, MmsModel, Precision,
+    PhonemeChunk as PiperPhonemeChunk, PiperModel, SherpaVitsModel, SileroModel,
 };
 use translator_core::api::{LanguageCode, TranslatorError, VoiceName};
 use translator_core::catalog::{CatalogSnapshot, ResolvedTtsVoiceFiles};
@@ -482,9 +481,13 @@ fn load_speech_model(
         return Err(format!("Missing auxiliary path for TTS engine `{engine}`"));
     }
     // Threads beyond the performance cores land on efficiency cores, and every
-    // layer then waits on the slowest of them. High power pins the pool to the
+    // layer then waits on the slowest of them. This pins the pool to the
     // fastest cores instead of leaving placement to the scheduler.
-    let config = InferenceConfig::new(inference_threads).with_power(PowerMode::High);
+    let config = InferenceConfig {
+        cores: Cores::Fastest,
+        precision: Precision::Half,
+        ..InferenceConfig::new(inference_threads)
+    };
 
     match engine {
         TtsEngine::KokoroMnn => {
@@ -497,7 +500,11 @@ fn load_speech_model(
                 Path::new(model_path),
                 Path::new(aux_path),
                 language,
-                &config.clone().with_memory(MemoryMode::Low),
+                &InferenceConfig {
+                    memory: Memory::Small,
+                    precision: Precision::Full,
+                    ..config
+                },
             )
             .map_err(|err| format!("Failed to load Kokoro MNN voice: {err}"))?;
             if language == KokoroLanguage::Japanese {

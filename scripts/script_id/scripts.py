@@ -1,6 +1,7 @@
-"""The scripts the classifier tells apart: Wikipedias for text, Google Fonts subsets for type."""
+"""The scripts the classifier tells apart: Wikipedias for text, Google Fonts subsets for type.
+Vietnamese is written in Latin letters, but so many of its own that it has its own recognizer."""
 SCRIPTS = {
-    "latin": (("en", "fr", "de", "es", "pl", "tr", "vi", "id", "cs", "sw"), ("latin",)),
+    "latin": (("en", "fr", "de", "es", "pl", "tr", "id", "cs", "sw"), ("latin",)),
     "cyrillic": (("ru", "uk", "bg", "sr", "kk", "mn"), ("cyrillic",)),
     "greek": (("el",), ("greek",)),
     "armenian": (("hy",), ("armenian",)),
@@ -24,4 +25,5 @@ SCRIPTS = {
     "ethiopic": (("am", "ti"), ("ethiopic",)),
     "cjk": (("zh", "ja"), ("chinese-simplified", "chinese-traditional", "japanese")),
     "hangul": (("ko",), ("korean",)),
+    "vietnamese": (("vi",), ("vietnamese",)),
 }

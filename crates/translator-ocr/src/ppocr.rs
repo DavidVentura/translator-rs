@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use image::{DynamicImage, GenericImageView, GrayImage, Rgb, RgbImage, imageops::FilterType};
@@ -32,9 +32,9 @@ const REC_PUNCT_MIN_SCORE: f32 = 0.3;
 /// individually-weak signals; this rejects whole lines that never look strong on average).
 const REC_DROP_SCORE: f32 = 0.5;
 const REC_WHITESPACE_SPLIT_MAX_WIDTH: u32 = 960;
-/// One rec session per parallel worker, dispatched via rayon. Mirrors the demo's strategy:
-/// each session runs single-threaded (intra=1) on its own crop. Inter-session parallelism beats
-/// intra-session padding-and-batching on this workload because crop widths are heterogeneous
+/// Parallel rec workers, dispatched via rayon. Mirrors the demo's strategy: each worker runs the
+/// shared session single-threaded (intra=1) on its own crop. Inter-crop parallelism beats
+/// padding-and-batching on this workload because crop widths are heterogeneous
 /// and the per-graph compute is small enough that ORT/MNN intra-threading scales poorly.
 const REC_PARALLELISM: usize = 4;
 // Hard OOM ceiling, not a perf cap. The user's `maxImageSize` setting (and
@@ -284,10 +284,9 @@ pub struct PpocrDetector {
 /// present in the bucket. Input is a dewarped RGB strip; output is a 0..255 mask at the
 /// model's 48px height (width padded to a multiple of 8 for the 3-level pooling).
 pub struct PpocrInkModel {
-    // One session per rayon worker so buckets run in parallel without contention (each
-    // worker indexes its own session). High-memory load dequantizes int8 weights up front
+    // Rayon workers run buckets on it in parallel. High-memory load dequantizes int8 weights up front
     // so the conv-only matte uses the fast Winograd/Strassen paths, not per-tile dequant.
-    sessions: Vec<Mutex<MnnSession>>,
+    session: MnnSession,
     planes: InkPlanes,
 }
 
@@ -326,19 +325,12 @@ impl PpocrInkModel {
 
     fn load(spec: &PpocrInkSpec) -> Result<Self, TranslatorError> {
         let planes = InkPlanes::of(spec.kind);
-        // `load_conv` (MemoryMode::High) dequantizes the weight-quant model at load and
-        // runs the all-3x3 UNet through MNN's Winograd path — measured ~2x faster on
+        // `load_conv` (Memory::Large) dequantizes the weight-quant model at load and
+        // runs the all-3x3 UNet through the Winograd path — measured ~2x faster on
         // device than full-int8 + sdot GEMM (Winograd wins for these small 3x3 convs).
-        // One session per rayon worker, 1 intra-thread each (intra>1 hurts tiny convs).
-        let n = rayon::current_num_threads().clamp(1, 8);
-        let mut sessions = Vec::with_capacity(n);
-        for _ in 0..n {
-            sessions.push(Mutex::new(MnnSession::load_conv(
-                &spec.model_path,
-                Threading::Single,
-            )?));
-        }
-        Ok(Self { sessions, planes })
+        // Rayon workers share it, 1 intra-thread each (intra>1 hurts tiny convs).
+        let session = MnnSession::load_conv(&spec.model_path, Threading::Single)?;
+        Ok(Self { session, planes })
     }
 }
 
@@ -504,11 +496,7 @@ pub struct DewarpedStrip {
 }
 
 pub struct PpocrRecognizer {
-    /// One MnnSession per parallel worker. Each is wrapped in a Mutex but contention is zero —
-    /// the rayon worker at index `i` only touches `sessions[i]`. The Mutex is just there to
-    /// satisfy Sync on MnnSession's interior mutability without making assumptions about MNN's
-    /// thread-safety guarantees.
-    sessions: Vec<Mutex<MnnSession>>,
+    session: MnnSession,
     charset: Vec<char>,
     pool: ThreadPool,
     stretch: StripStretch,
@@ -809,11 +797,7 @@ impl PpocrEngine {
                         input[base + 2 * plane + idx] = px[chan[2]] as f32 / 255.0;
                     }
                 }
-                let slot = rayon::current_thread_index().unwrap_or(0) % ink.sessions.len();
-                let run = ink.sessions[slot]
-                    .lock()
-                    .expect("ink session poisoned")
-                    .run(&input, &[nb, 3, h as usize, bw as usize]);
+                let run = ink.session.run(&input, &[nb, 3, h as usize, bw as usize]);
                 let Ok((o, _)) = run else { return Vec::new() };
                 assert_eq!(
                     o.len(),
@@ -927,9 +911,8 @@ impl PpocrEngine {
         }
         if !prepared.is_empty() {
             log::info!(
-                "ppocr ink: {} strips in {n_batches} batches, {} sessions — pre={:.1}ms infer={:.1}ms",
+                "ppocr ink: {} strips in {n_batches} batches — pre={:.1}ms infer={:.1}ms",
                 prepared.len(),
-                ink.sessions.len(),
                 pre_us as f32 / 1000.0,
                 inf_us as f32 / 1000.0,
             );
@@ -994,7 +977,7 @@ impl PpocrEngine {
     ) -> Result<Vec<StripChar>, TranslatorError> {
         let recognizer = self.recognizer(script)?;
         let timings = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
-        let result = recognizer.recognize_one(strip, 0, &timings)?;
+        let result = recognizer.recognize_one(strip, &timings)?;
         Ok(result
             .chars
             .into_iter()
@@ -1384,15 +1367,7 @@ impl PpocrEngine {
                 recognizer.pool.install(|| {
                     indices
                         .par_iter()
-                        .map(|&idx| {
-                            let worker_idx = rayon::current_thread_index().unwrap_or(0)
-                                % recognizer.sessions.len();
-                            recognizer.recognize_one(
-                                &rec_chunks[idx].image,
-                                worker_idx,
-                                &timings_us,
-                            )
-                        })
+                        .map(|&idx| recognizer.recognize_one(&rec_chunks[idx].image, &timings_us))
                         .collect()
                 });
             rec_wall_ms += t_rec_wall.elapsed().as_secs_f32() * 1000.0;
@@ -2657,10 +2632,7 @@ impl PpocrRecognizer {
         keys_path: &Path,
         stretch: StripStretch,
     ) -> Result<Self, TranslatorError> {
-        let mut sessions = Vec::with_capacity(REC_PARALLELISM);
-        for _ in 0..REC_PARALLELISM {
-            sessions.push(Mutex::new(MnnSession::load(model_path, Threading::Single)?));
-        }
+        let session = MnnSession::load(model_path, Threading::Single)?;
         let charset = load_charset(keys_path)?;
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(REC_PARALLELISM)
@@ -2673,19 +2645,18 @@ impl PpocrRecognizer {
                 )
             })?;
         Ok(Self {
-            sessions,
+            session,
             charset,
             pool,
             stretch,
         })
     }
 
-    /// Run rec on a single crop using `sessions[session_idx]`. Each call is a batch-of-1 MNN
+    /// Run rec on a single crop. Each call is a batch-of-1 MNN
     /// inference at the crop's actual aspect ratio — no padding waste.
     fn recognize_one(
         &self,
         image: &DynamicImage,
-        session_idx: usize,
         timings_us: &(AtomicU64, AtomicU64, AtomicU64),
     ) -> Result<RecResult, TranslatorError> {
         let t_pre = Instant::now();
@@ -2714,12 +2685,7 @@ impl PpocrRecognizer {
             .fetch_add(t_pre.elapsed().as_micros() as u64, Ordering::Relaxed);
 
         let t_infer = Instant::now();
-        let (out_data, out_shape) = {
-            let session = self.sessions[session_idx]
-                .lock()
-                .expect("ppocr rec session mutex poisoned");
-            session.run(&buf, &[1, 3, target_h, w_us])?
-        };
+        let (out_data, out_shape) = self.session.run(&buf, &[1, 3, target_h, w_us])?;
         timings_us
             .1
             .fetch_add(t_infer.elapsed().as_micros() as u64, Ordering::Relaxed);

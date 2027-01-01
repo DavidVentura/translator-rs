@@ -47,20 +47,25 @@ _UNICODE = {
     "MYANMAR": "myanmar", "ETHIOPIC": "ethiopic", "CJK": "cjk", "HIRAGANA": "cjk", "KATAKANA": "cjk",
     "KATAKANA-HIRAGANA": "cjk", "HANGUL": "hangul",
 }
+# A line with any of these is Vietnamese. Without one it is Latin, whatever its language: short
+# Vietnamese words look like any others.
+VIETNAMESE = re.compile("[\u1ea0-\u1ef9\u01a0\u01a1\u01af\u01b0]")
+ALPHABET = {"vietnamese": "latin"}
 # Scripts met on the same signs.
 TOGETHER = (
     ("gurmukhi", "devanagari"), ("sinhala", "tamil"), ("armenian", "cyrillic"), ("georgian", "cyrillic"),
     ("odia", "devanagari"), ("hebrew", "arabic"), ("devanagari", "arabic"), ("bengali", "devanagari"),
     ("kannada", "devanagari"), ("telugu", "devanagari"), ("cjk", "hangul"), ("thai", "cjk"), ("lao", "thai"),
     ("malayalam", "devanagari"), ("gujarati", "devanagari"), ("khmer", "cjk"), ("myanmar", "cjk"), ("greek", "cyrillic"),
+    ("vietnamese", "latin"), ("vietnamese", "cjk"),
 )
 # Latin, Greek and Cyrillic share capitals, so a word of those goes to the likelier script.
-OFTEN = {"latin": 4, "cyrillic": 3, "greek": 2}
+OFTEN = {"latin": 4, "cyrillic": 3, "greek": 2, "vietnamese": 2}
 # Urdu signs are set in Nastaliq, a style only these few faces have.
 FAMILY_SHARE = {"Noto Nastaliq Urdu": 8, "Gulzar": 6}
 SLANT_FRAC = 0.2
 HOLLOW_FRAC = 0.04
-CASED = {"latin", "cyrillic", "greek", "armenian"}
+CASED = {"latin", "cyrillic", "greek", "armenian", "vietnamese"}
 # No face has both the Chinese and the Japanese characters. draw_font checks each text.
 NEEDED = {"cjk": 0.5, "hangul": 0.9}
 UNSPACED = {"thai", "lao", "khmer", "myanmar", "cjk"}
@@ -89,7 +94,7 @@ class Source:
 
 def _letters(lines: list[str], name: str) -> str:
     """The letters that make up nearly all of the text."""
-    counts = Counter(c for line in lines[:20000] for c in line if script_of(c) == name)
+    counts = Counter(c for line in lines[:20000] for c in line if script_of(c) == ALPHABET.get(name, name))
     total, seen, out = sum(counts.values()), 0, []
     for ch, n in counts.most_common():
         out.append(ch)
@@ -125,7 +130,7 @@ def build_index(work: str) -> tuple[dict[str, Source], list[tuple[str, str]]]:
         for wiki in wikis:
             with open(os.path.join(work, "text", f"{wiki}.txt"), encoding="utf-8") as f:
                 lines += f.read().split("\n")
-        lines = [x for x in lines if sum(script_of(c) == name for c in x) > len(x) * 0.5]
+        lines = [x for x in lines if sum(script_of(c) == ALPHABET.get(name, name) for c in x) > len(x) * 0.5]
         letters = _letters(lines, name)
         groups: dict[str, list[str]] = {}
         for path, fam in family.items():
@@ -166,7 +171,7 @@ def words_of(name: str, source: Source, rng: random.Random, budget: int) -> str:
                 at += 1
             text = text[at:at + budget].strip()
         else:
-            words = [w for w in (re.sub(r"^\W+|\W+$", "", w) for w in line.split()) if w and all(script_of(c) == name for c in w)]
+            words = [w for w in (re.sub(r"^\W+|\W+$", "", w) for w in line.split()) if w and all(script_of(c) == ALPHABET.get(name, name) for c in w)]
             if not words:
                 continue
             at, text = rng.randrange(len(words)), ""
@@ -222,8 +227,11 @@ def make_runs(sources: dict[str, Source], rng: random.Random, name: str) -> list
 def slice_classes(marks: list[tuple[int, int, str]], offset: int, width: int, scale: float, source_columns: np.ndarray) -> np.ndarray:
     """The class of every SLICE columns of the finished strip."""
     columns = np.full(width, IGNORE, np.int16)
+    vietnamese = any(VIETNAMESE.match(ch) for _, _, ch in marks)
     for a, b, ch in marks:
         name = script_of(ch)
+        if name == "latin" and vietnamese:
+            name = "vietnamese"
         columns[offset + a:offset + b] = NAMES.index(name) if name else SHARED if ch != " " else IGNORE
     columns = columns[np.clip(np.rint(source_columns), 0, width - 1).astype(int)]
     out_width = max(16, round(width * scale))
@@ -259,7 +267,7 @@ def slanted(cov: np.ndarray, lean: float) -> tuple[np.ndarray, int]:
 
 def sample(sources: dict[str, Source], outside: list, rng: random.Random) -> tuple[np.ndarray, np.ndarray] | None:
     if (r := rng.random()) < 0.03:
-        strip = recgen._to_strip(recgen.make_negative(rng, _sliver_spec(tuple(f[0] for f in sources["latin"].families[:60]))).astype(np.float32) / 255.0)[:, :MAX_WIDTH]
+        strip = recgen._to_strip(recgen.make_negative(rng, _sliver_spec(tuple(f[0] for f in sources["latin"].families[:60]))).astype(np.float32) / 255.0, 1.0)[:, :MAX_WIDTH]
         return strip, np.full(-(-strip.shape[1] // SLICE), OTHER, np.int8)
     foreign = r < 0.06
     if foreign:
@@ -311,7 +319,7 @@ def sample(sources: dict[str, Source], outside: list, rng: random.Random) -> tup
     image = recgen.compose(rng, strip, height)
     if not legible(image, strip, height) or recgen.contrast(image, strip) < recgen.MIN_CONTRAST:
         return None
-    out = recgen._to_strip(image)
+    out = recgen._to_strip(image, 1.0)
     classes = slice_classes(marks, left + pad, strip.shape[1], STRIP_HEIGHT / height, columns)
     if foreign:
         classes[classes != IGNORE] = OTHER

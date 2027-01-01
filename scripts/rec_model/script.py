@@ -124,6 +124,8 @@ class Script:
     symbols: str = ""
     sentence_end: str = ""  # beyond .!?
     strip: str = ""  # optional marks deleted from the corpus
+    # Written in Latin letters plus some of its own, so its words mix the two.
+    latin_alphabet: bool = False
     # For scripts that put no space between words: a pattern for one syllable. Lines are cut
     # between syllables, and a run of them stands in for a word.
     syllable: str = ""
@@ -328,7 +330,7 @@ class Text:
                 word = self._run(pieces[at:at + rng.randint(1, 4)])
             else:
                 word = _bare(rng.choice(pieces))
-            if word and not set(word) & COMMON:
+            if word.isalpha() if self.script.latin_alphabet else word and not set(word) & COMMON:
                 return word
         raise ValueError(f"{self.script.name}: found no words in the corpus")
 

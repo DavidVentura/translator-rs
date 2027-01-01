@@ -2,7 +2,7 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Mutex;
 
-use mnn_sys::{ModuleEngine, NamedInput, NamedOutput, TensorData};
+use mnn_rs::engine::{Engine, Input, NamedInput};
 
 use crate::inference::{
     HAS_OBJ_OUTPUT_NAME, MODEL_INPUT_NAME, POINTS_OUTPUT_NAME, load_doc_align_engine,
@@ -65,7 +65,7 @@ pub struct WarpedImageRgba {
 }
 
 pub struct DocAligner {
-    engine: Mutex<ModuleEngine>,
+    engine: Mutex<Engine>,
 }
 
 impl DocAligner {
@@ -125,10 +125,10 @@ impl DocAligner {
                 .lock()
                 .expect("doc-align session mutex poisoned");
             let outputs = engine
-                .run_named_dynamic(
+                .run_named(
                     &[NamedInput {
                         name: MODEL_INPUT_NAME,
-                        data: TensorData::F32(&tensor_buf),
+                        data: Input::Real(&tensor_buf),
                         shape: &input_shape,
                     }],
                     &[POINTS_OUTPUT_NAME, HAS_OBJ_OUTPUT_NAME],
@@ -140,8 +140,10 @@ impl DocAligner {
                     )
                 })?;
 
-            let points = output_data(&outputs, POINTS_OUTPUT_NAME)?;
-            let has_obj = output_data(&outputs, HAS_OBJ_OUTPUT_NAME)?;
+            let [points, has_obj] = &outputs[..] else {
+                unreachable!("two outputs were asked for");
+            };
+            let (points, has_obj) = (&points.data, &has_obj.data);
             if points.len() < 8 || has_obj.is_empty() {
                 return Err(TranslatorError::new(
                     TranslatorErrorKind::Internal,
@@ -185,19 +187,6 @@ impl DocAligner {
             confidence,
         }))
     }
-}
-
-fn output_data<'a>(outputs: &'a [NamedOutput], name: &str) -> Result<&'a [f32], TranslatorError> {
-    outputs
-        .iter()
-        .find(|output| output.name == name)
-        .map(|output| output.data.as_slice())
-        .ok_or_else(|| {
-            TranslatorError::new(
-                TranslatorErrorKind::Internal,
-                format!("doc-align output `{name}` missing"),
-            )
-        })
 }
 
 /// Map `rgba` (width×height) into the model's planar RGB f32 tensor (3×256×256, /255). The

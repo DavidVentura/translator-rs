@@ -228,8 +228,8 @@ required-features = ["planar-tracker"]
 # [patch."https://github.com/DavidVentura/mnn-sys"]
 # mnn-sys = { path = "../mnn-sys" }
 
-# [patch."https://github.com/DavidVentura/piper-rs"]
-# piper-rs = { path = "../piper-rs" }
+[patch."https://github.com/DavidVentura/piper-rs"]
+piper-rs = { path = "../piper-rs" }
 
 # [patch."https://github.com/DavidVentura/mupdf-rs"]
 # mupdf-rs = { path = "../mupdf-rs" }

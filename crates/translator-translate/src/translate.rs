@@ -510,8 +510,10 @@ fn absolute_install_path(base_dir: &str, install_path: &str) -> PathBuf {
 /// it constrains is a per-pack trade: the en-es table stops a model that
 /// otherwise invents ("1987" → "Categoría: 1987"), and the ug-en table holds
 /// FLORES up by 0.8 chrF++, while the en-ug model gains on every short golden
-/// line without it and pays ~2× decode time.
-const FULL_VOCABULARY_TARGETS: &[&str] = &["ug"];
+/// line without it and pays ~2× decode time. Japanese, Chinese and Korean render
+/// everyday phrases as a whole ("how are you" → お元気ですか), so no single source
+/// word admits the pieces they need.
+const FULL_VOCABULARY_TARGETS: &[&str] = &["ug", "ja", "ko", "zh", "zh_hant"];
 
 fn uses_shortlist(to_code: &str) -> bool {
     !FULL_VOCABULARY_TARGETS.contains(&to_code)
@@ -619,8 +621,10 @@ pub fn translate_html_via_dom(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn only_uyghur_target_decodes_without_shortlist() {
-        assert!(!super::uses_shortlist("ug"));
+    fn targets_the_shortlist_starves_decode_without_it() {
+        for target in ["ug", "ja", "ko", "zh", "zh_hant"] {
+            assert!(!super::uses_shortlist(target), "{target}");
+        }
         assert!(super::uses_shortlist("en"));
         assert!(super::uses_shortlist("es"));
         assert!(super::uses_shortlist("ka"));

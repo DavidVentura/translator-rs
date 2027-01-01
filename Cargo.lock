@@ -137,6 +137,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "arm-simd"
+version = "0.1.0"
+dependencies = [
+ "fearless_simd",
+ "libc",
+]
+
+[[package]]
 name = "ascii"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -693,7 +701,6 @@ dependencies = [
 [[package]]
 name = "espeak-rs"
 version = "0.1.9"
-source = "git+https://github.com/DavidVentura/piper-rs#3cf4219cc85c70c9aa52ce05a7eb42fb78284ae3"
 dependencies = [
  "espeak-rs-sys",
 ]
@@ -701,7 +708,6 @@ dependencies = [
 [[package]]
 name = "espeak-rs-sys"
 version = "0.1.9"
-source = "git+https://github.com/DavidVentura/piper-rs#3cf4219cc85c70c9aa52ce05a7eb42fb78284ae3"
 dependencies = [
  "bindgen 0.69.5",
  "cmake",
@@ -740,6 +746,12 @@ checksum = "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c"
 dependencies = [
  "simd-adler32",
 ]
+
+[[package]]
+name = "fearless_simd"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f01f72121f35ff82c86494a151be666e9f76c6614e4b30a98db901247630d908"
 
 [[package]]
 name = "filetime"
@@ -1811,6 +1823,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mnn-rs"
+version = "0.1.0"
+dependencies = [
+ "arm-simd",
+ "fearless_simd",
+ "libc",
+]
+
+[[package]]
 name = "mnn-sys"
 version = "0.1.0"
 source = "git+https://github.com/DavidVentura/mnn-sys#5d3e91767edaa1198776881cfc379556e7520a54"
@@ -2268,13 +2289,12 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 [[package]]
 name = "piper-rs"
 version = "0.1.9"
-source = "git+https://github.com/DavidVentura/piper-rs#3cf4219cc85c70c9aa52ce05a7eb42fb78284ae3"
 dependencies = [
  "espeak-rs",
  "fst",
  "half",
  "log",
- "mnn-sys",
+ "mnn-rs",
  "mucab",
  "ndarray",
  "ndarray-npy",
@@ -3329,7 +3349,7 @@ name = "translator-align"
 version = "0.1.0"
 dependencies = [
  "log",
- "mnn-sys",
+ "mnn-rs",
  "translator-core",
  "uniffi",
 ]
@@ -3425,9 +3445,8 @@ version = "0.1.0"
 dependencies = [
  "image",
  "imageproc",
- "libc",
  "log",
- "mnn-sys",
+ "mnn-rs",
  "rayon",
  "translator-core",
  "translator-raster",
@@ -3520,7 +3539,6 @@ name = "translator-tts"
 version = "0.1.0"
 dependencies = [
  "log",
- "mnn-sys",
  "piper-rs",
  "translator-core",
  "translator-transliterate",
