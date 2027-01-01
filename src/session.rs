@@ -237,10 +237,7 @@ impl TranslatorSession {
 
     /// Delete the source `.onnx` of each job without converting (either the user
     /// opted to drop these models instead of migrating them, or a cleanup-only
-    /// job whose `.mnn` already exists). The actual ONNX→MNN conversion runs in a
-    /// separate link unit (the `translator-convert` crate / its own native lib)
-    /// because the MNN converter and slimt's sentencepiece vendor incompatible
-    /// protobufs that cannot coexist in one binary.
+    /// job whose `.mnn` already exists).
     pub fn discard_migration(&self, jobs: &[MigrationJob]) {
         let base_dir = self.snapshot().base_dir.clone();
         let base = std::path::Path::new(&base_dir);

@@ -1,12 +1,28 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use translator_convert::{WeightQuant, convert};
+use mnn_convert::{Bits, Options, Start, WeightFormat, convert};
+
+fn quantized(bits: Bits) -> WeightFormat {
+    WeightFormat::Quantized {
+        bits,
+        block: None,
+        start: Start::Least,
+    }
+}
+
+// An interrupted run must not leave a truncated `.mnn` in the bucket, where the
+// index would take it for a finished conversion.
+fn replace(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let mut part = path.as_os_str().to_owned();
+    part.push(".tmp");
+    std::fs::write(&part, content)?;
+    std::fs::rename(&part, path)
+}
 
 // Stage a `.mnn` blob into the bucket for a new model. The public index rewrites
 // each model `.onnx` to its sibling `.mnn` and requires the `.mnn` to already
 // exist, so new models must be converted before `generate_index.py --mode
-// public`. Uses the same `translator_convert` path (mnn-sys) the app runs
-// on-device, so the output is byte-equivalent to a fresh install's conversion.
+// public`.
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
@@ -15,20 +31,38 @@ fn main() {
     }
     let onnx = PathBuf::from(&args[1]);
     let mnn = PathBuf::from(&args[2]);
-    let quant = match args.get(3).map(String::as_str) {
-        None | Some("8") => WeightQuant::Bits(8),
-        Some("none") => WeightQuant::None,
-        Some(bits) => match bits.parse() {
-            Ok(bits) => WeightQuant::Bits(bits),
-            Err(_) => {
+    let weights = match args.get(3).map(String::as_str) {
+        None => quantized(Bits::EIGHT),
+        Some("none") => WeightFormat::Real,
+        Some(bits) => match bits.parse().ok().and_then(Bits::new) {
+            Some(bits) => quantized(bits),
+            None => {
                 eprintln!("bad weight_quant_bits `{bits}`");
                 std::process::exit(2);
             }
         },
     };
+    let options = Options {
+        weights,
+        exceptions: Vec::new(),
+    };
 
-    if let Err(err) = convert(&onnx, &mnn, quant) {
-        eprintln!("{err}");
+    let model = match std::fs::read(&onnx) {
+        Ok(model) => model,
+        Err(err) => {
+            eprintln!("failed to read `{}`: {err}", onnx.display());
+            std::process::exit(1);
+        }
+    };
+    let converted = match convert(&model, &options) {
+        Ok(converted) => converted,
+        Err(err) => {
+            eprintln!("failed to convert `{}`: {err}", onnx.display());
+            std::process::exit(1);
+        }
+    };
+    if let Err(err) = replace(&mnn, &converted) {
+        eprintln!("failed to write `{}`: {err}", mnn.display());
         std::process::exit(1);
     }
     println!("wrote {}", mnn.display());

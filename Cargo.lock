@@ -1823,23 +1823,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mnn-convert"
+version = "0.1.0"
+
+[[package]]
 name = "mnn-rs"
 version = "0.1.0"
 dependencies = [
  "arm-simd",
  "fearless_simd",
  "libc",
-]
-
-[[package]]
-name = "mnn-sys"
-version = "0.1.0"
-source = "git+https://github.com/DavidVentura/mnn-sys#5d3e91767edaa1198776881cfc379556e7520a54"
-dependencies = [
- "bindgen 0.69.5",
- "cc",
- "cmake",
- "ndarray",
 ]
 
 [[package]]
@@ -3307,6 +3300,7 @@ dependencies = [
  "log",
  "lopdf",
  "minifb",
+ "mnn-convert",
  "mupdf",
  "ndarray",
  "piper-rs",
@@ -3321,7 +3315,6 @@ dependencies = [
  "toml 0.8.23",
  "translator-align",
  "translator-asr",
- "translator-convert",
  "translator-core",
  "translator-dictionary",
  "translator-doc",
@@ -3361,13 +3354,6 @@ dependencies = [
  "tinyasr",
  "translator-core",
  "uniffi",
-]
-
-[[package]]
-name = "translator-convert"
-version = "0.1.0"
-dependencies = [
- "mnn-sys",
 ]
 
 [[package]]
